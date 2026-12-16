@@ -100,7 +100,7 @@ if [ "$(getent passwd relaycat | cut -d: -f7)" != "/bin/sh" ]; then
   usermod -s /bin/sh relaycat
 fi
 install -d -m 0755 -o root -g root /usr/local/libexec/relaycat
-install -d -m 0750 -o root -g root /etc/relaycat
+install -d -m 0750 -o root -g relaycat-sb /etc/relaycat
 install -d -m 0750 -o root -g relaycat-sb /etc/relaycat/sing-box
 install -d -m 0750 -o relaycat -g relaycat /var/lib/relaycat
 install -d -m 0700 -o root -g root /var/lib/relaycat/backups
@@ -123,6 +123,7 @@ install -o root -g root -m 0755 "$TMPDIR_RC/relaycat-helper" /usr/local/libexec/
 printf '%s' '`)
 	b.WriteString(pubB64)
 	b.WriteString(`' | base64 -d > "$TMPDIR_RC/pubkey"
+printf '\n' >> "$TMPDIR_RC/pubkey"
 if [ "$(wc -l < "$TMPDIR_RC/pubkey")" -ne 1 ]; then echo 'invalid public key line count' >&2; exit 1; fi
 grep -Eq '^ecdsa-sha2-nistp521 ' "$TMPDIR_RC/pubkey" || { echo 'invalid management public key type' >&2; exit 1; }
 { printf '%s' 'restrict,command="/usr/local/libexec/relaycat/relaycat-remote" '; cat "$TMPDIR_RC/pubkey"; printf '\n'; } > "$TMPDIR_RC/authorized_keys"
@@ -164,7 +165,7 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=true

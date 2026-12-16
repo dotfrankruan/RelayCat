@@ -25,8 +25,6 @@ import (
 
 	"relaycat/internal/audit"
 	"relaycat/internal/auth"
-	"relaycat/internal/bootstrap"
-	"relaycat/internal/database"
 	"relaycat/internal/model"
 	"relaycat/internal/provision"
 	"relaycat/internal/store"
@@ -478,8 +476,3 @@ func (s *Server) RegisterTaskRunners() error {
 	})
 	return nil
 }
-
-var (
-	_ = database.ErrNotFound
-	_ = bootstrap.RemotePath
-)

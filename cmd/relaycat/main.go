@@ -63,6 +63,8 @@ Usage:
   relaycat doctor  [--data-dir DIR]
   relaycat backup  [--data-dir DIR] [--out FILE] [--force]
   relaycat restore [--data-dir DIR] --in FILE [--force]
+  relaycat export  [--data-dir DIR] --device NAME_OR_ID [--format mihomo|surge|sip002|shadowrocket]
+                   [--servers ID,ID] [--entry landing=entry] --out FILE [--force]
 
 Run "relaycat <command> -h" for command flags.
 `)
@@ -85,6 +87,8 @@ func run(args []string) int {
 		err = cmdBackup(args[1:])
 	case "restore":
 		err = cmdRestore(args[1:])
+	case "export":
+		err = cmdExport(args[1:])
 	case "help", "-h", "--help":
 		usage()
 		return 0
@@ -157,6 +161,11 @@ func cmdServe(args []string) error {
 	if err := os.Chmod(absData, 0o700); err != nil {
 		return fmt.Errorf("secure data directory permissions: %w", err)
 	}
+	dirLock, err := lockDataDir(absData)
+	if err != nil {
+		return err
+	}
+	defer dirLock.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -229,7 +238,7 @@ func cmdServe(args []string) error {
 	url := fmt.Sprintf("http://%s:%d/", displayHost, actualPort)
 	fmt.Printf("RelayCat %s is running at %s (Vault locked until unlocked in the Dashboard)\n", version, url)
 	fmt.Printf("Data directory: %s\n", absData)
-	fmt.Println("Press Ctrl+C to stop. Press Ctrl+C now if a password prompt appears.")
+	fmt.Println("Press Ctrl+C to stop.")
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.Serve(ln) }()
@@ -448,6 +457,14 @@ func cmdRestore(args []string) error {
 		dataDir = defaultDataDir()
 	}
 	absData, _ := filepath.Abs(dataDir)
+	if err := os.MkdirAll(absData, 0o700); err != nil {
+		return fmt.Errorf("prepare data directory: %w", err)
+	}
+	dirLock, err := lockDataDir(absData)
+	if err != nil {
+		return err
+	}
+	defer dirLock.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	old, err := backup.Restore(ctx, *in, filepath.Join(absData, "relaycat.db"), *force)

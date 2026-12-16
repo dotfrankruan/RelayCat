@@ -181,7 +181,7 @@ func (s *Service) InstallSingBox(ctx context.Context, serverID string, progress 
 	if err != nil {
 		return nil, err
 	}
-	if srv.Status != model.ServerStatusBootstrapped && srv.Status != model.ServerStatusReady {
+	if srv.Status != model.ServerStatusBootstrapped && srv.Status != model.ServerStatusReady && srv.Status != model.ServerStatusError {
 		return nil, fmt.Errorf("服务器当前状态 %q 不允许安装 sing-box（需要已通过引导）", srv.Status)
 	}
 	if progress != nil {

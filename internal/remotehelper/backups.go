@@ -198,21 +198,34 @@ func (b *backupStore) list() ([]protocol.BackupInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]protocol.BackupInfo, 0, len(ids))
+	type backupEntry struct {
+		info protocol.BackupInfo
+		mod  time.Time
+	}
+	entries := make([]backupEntry, 0, len(ids))
 	for _, id := range ids {
 		p, _ := b.path(id)
 		st, err := os.Stat(p)
 		if err != nil {
 			continue
 		}
-		out = append(out, protocol.BackupInfo{ID: id, CreatedAt: st.ModTime().Unix(), Size: st.Size()})
+		entries = append(entries, backupEntry{
+			info: protocol.BackupInfo{ID: id, CreatedAt: st.ModTime().Unix(), Size: st.Size()},
+			mod:  st.ModTime(),
+		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt == out[j].CreatedAt {
-			return out[i].ID > out[j].ID
+	// Sort by full-precision modification time (sub-second) so multiple backups
+	// created within the same second are pruned in true creation order.
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].mod.Equal(entries[j].mod) {
+			return entries[i].info.ID > entries[j].info.ID
 		}
-		return out[i].CreatedAt > out[j].CreatedAt
+		return entries[i].mod.After(entries[j].mod)
 	})
+	out := make([]protocol.BackupInfo, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.info)
+	}
 	return out, nil
 }
 

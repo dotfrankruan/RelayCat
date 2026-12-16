@@ -45,9 +45,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ *auth.
 		}
 	}
 	recentAudit, _ := s.Audit.List(r.Context(), 8, 0)
-	if recentAudit == nil {
-		recentAudit = nil
-	}
 	st := s.Vault.Status(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"counts": map[string]any{

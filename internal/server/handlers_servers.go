@@ -13,7 +13,6 @@ import (
 	"relaycat/internal/auth"
 	"relaycat/internal/database"
 	"relaycat/internal/model"
-	"relaycat/internal/protocol"
 	"relaycat/internal/remote"
 	"relaycat/internal/singbox"
 	"relaycat/internal/ss2022"
@@ -147,9 +146,6 @@ func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request, _ *auth.Ses
 	}
 	if !probe.SudoAvailable {
 		warnings = append(warnings, "初始账户没有免密 sudo 权限；首次引导需要管理员明确授权 sudo。")
-	}
-	if probe.PortListening(22) && probe.PortListening(2200) && probe.Port == 2200 {
-		// purely informational; never suggest firewall or SSH changes
 	}
 	suggested := suggestProxyPort(probe)
 	s.Audit.Log(r.Context(), "server.probe", "server", req.Host, "success", map[string]any{
@@ -405,7 +401,7 @@ func (s *Server) handleInstallServer(w http.ResponseWriter, r *http.Request, _ *
 	if !ok {
 		return
 	}
-	if srv.Status != model.ServerStatusBootstrapped && srv.Status != model.ServerStatusReady {
+	if srv.Status != model.ServerStatusBootstrapped && srv.Status != model.ServerStatusReady && srv.Status != model.ServerStatusError {
 		writeErr(w, http.StatusConflict, "invalid_state", "服务器当前状态不允许安装 sing-box，请先完成引导")
 		return
 	}
@@ -504,5 +500,3 @@ func (s *Server) handleRotateServerKey(w http.ResponseWriter, r *http.Request, _
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"task": task})
 }
-
-var _ = protocol.Version

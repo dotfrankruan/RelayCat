@@ -1,4 +1,4 @@
-/* RelayCat Dashboard — vanilla JS, no external dependencies, no localStorage. */
+/* RelayCat Dashboard — vanilla JS, no external dependencies, no browser storage. */
 (() => {
   "use strict";
 
@@ -107,6 +107,7 @@
     return el;
   }
   function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
+  function setChildren(el, ...children) { clear(el); appendChildren(el, children); return el; }
   function button(label, cls, onClick, opts = {}) {
     const b = h("button", { type: opts.type || "button", class: "btn " + (cls || ""), disabled: !!opts.disabled, title: opts.title || null, onclick: onClick });
     if (opts.icon) b.appendChild(icon(opts.icon, opts.iconSize || 15));
@@ -743,6 +744,7 @@
       }
     } catch (e) {
       if (isSessionError(e)) return;
+      console.error("RelayCat route load failed:", e && e.stack ? e.stack : e);
       if (seq === state.routeSeq) errorPage(e.message || "加载失败");
     }
   }
@@ -1033,7 +1035,7 @@
       h("div", { class: "grow" }, h("div", { class: "strong mono small" }, ev.action), h("div", { class: "small muted" }, fmtTime(ev.ts ? new Date(ev.ts * 1000) : null) + (ev.resource_type ? " · " + ev.resource_type + ":" + shortId(ev.resource_id) : ""))),
       outcomeBadge(ev.outcome)))) : h("div", { class: "empty" }, h("div", { class: "empty-sub" }, "暂无审计事件"));
 
-    content.replaceChildren(stats, onboarding, quick, serverCard,
+    setChildren(content, stats, onboarding, quick, serverCard,
       h("div", { class: "grid grid-2" },
         h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "card-title" }, "最近部署任务"), linkButton("全部任务", "#/tasks", "sm")), h("div", { class: "card-body" }, taskList)),
         h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "card-title" }, "最近审计事件"), linkButton("审计日志", "#/audit", "sm")), h("div", { class: "card-body" }, auditList))));
@@ -1062,6 +1064,7 @@
       if (s.status === "bootstrapped") {
         return button("安装 sing-box", "primary sm", () => confirmInstallServer(s), { icon: "export", iconSize: 14 });
       }
+      if (s.status === "error") return button("重试安装/部署", "primary sm", () => confirmInstallServer(s), { icon: "refreshKey", iconSize: 14 });
       if (s.status === "ready") return linkButton("查看详情", "#/servers/" + encodeURIComponent(s.id), "primary sm");
       return linkButton("查看详情", "#/servers/" + encodeURIComponent(s.id), "sm");
     };
@@ -1141,7 +1144,7 @@
     };
     const errBox = errorBox();
     const actions = h("div", { class: "row wrap" },
-      s.status === "bootstrapped" ? button("安装 sing-box", "primary", () => confirmInstallServer(s), { icon: "export" }) : null,
+      (s.status === "bootstrapped" || s.status === "error") ? button(s.status === "error" ? "重试安装/部署" : "安装 sing-box", "primary", () => confirmInstallServer(s), { icon: "export" }) : null,
       installed ? button("重新部署配置", "primary", () => confirmApplyServer(s), { icon: "refreshKey" }) : null,
       installed ? serviceBtn("start", "启动服务", false) : null,
       installed ? serviceBtn("restart", "重启服务", true) : null,
@@ -1177,13 +1180,13 @@
     const devTable = devices.length ? h("div", { class: "table-wrap" }, h("table", { class: "data" },
       h("thead", null, h("tr", null, ["设备", "SIP023 用户名", "方法", "状态", "密钥轮换时间", "创建时间"].map((x) => h("th", null, x)))),
       h("tbody", null, devices.map((d) => h("tr", null,
-        h("td", null, h("div", { class: "cell-title" }, d.device_name || "—"), h("div", { class: "cell-sub" }, d.device_status || ""))),
+        h("td", null, h("div", { class: "cell-title" }, d.device_name || "—"), h("div", { class: "cell-sub" }, d.device_status || "")),
         h("td", { class: "mono" }, d.user_name),
         h("td", { class: "mono small" }, d.method || "—"),
         h("td", null, effectiveBadge(d.effective)),
         h("td", null, fmtTime(d.rotated_at)),
-        h("td", null, fmtTime(d.created_at)))))) : h("div", { class: "empty" }, h("div", { class: "empty-sub" }, "尚未授权任何设备。前往「设备」页添加设备并授予此服务器的访问权限。"), linkButton("前往设备页", "#/devices", "sm primary"));
-    content.replaceChildren(
+        h("td", null, fmtTime(d.created_at))))))) : h("div", { class: "empty" }, h("div", { class: "empty-sub" }, "尚未授权任何设备。前往「设备」页添加设备并授予此服务器的访问权限。"), linkButton("前往设备页", "#/devices", "sm primary"));
+    setChildren(content,
       h("div", { class: "row between wrap" },
         h("div", { class: "row wrap" }, linkButton("返回服务器", "#/servers", "sm ghost", { icon: "back" }), serverStatusBadge(s.status), installed ? serviceBadge(s.service_status) : badge("sing-box 未部署", "warn")),
         actions),
