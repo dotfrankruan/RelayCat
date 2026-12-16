@@ -1,0 +1,20 @@
+# Build outputs
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Local runtime state and secrets — never commit
+.relaycat/
+*.db
+*.db-wal
+*.db-shm
+*.rcbackup
+.env
+.env.*
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
