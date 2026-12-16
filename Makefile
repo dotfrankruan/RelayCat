@@ -16,8 +16,8 @@ artifacts:
 	  echo "building helper/remote for linux/$$arch"; \
 	  CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags "-s -w" -o /tmp/relaycat-helper-$$arch ./cmd/relaycat-helper || exit 1; \
 	  CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags "-s -w" -o /tmp/relaycat-remote-$$arch ./cmd/relaycat-remote || exit 1; \
-	  gzip -9 -c /tmp/relaycat-helper-$$arch > $(ARTIFACT_DIR)/linux_$$arch/relaycat-helper.gz || exit 1; \
-	  gzip -9 -c /tmp/relaycat-remote-$$arch > $(ARTIFACT_DIR)/linux_$$arch/relaycat-remote.gz || exit 1; \
+	  gzip -n -9 -c /tmp/relaycat-helper-$$arch > $(ARTIFACT_DIR)/linux_$$arch/relaycat-helper.gz || exit 1; \
+	  gzip -n -9 -c /tmp/relaycat-remote-$$arch > $(ARTIFACT_DIR)/linux_$$arch/relaycat-remote.gz || exit 1; \
 	  rm -f /tmp/relaycat-helper-$$arch /tmp/relaycat-remote-$$arch; \
 	done
 
