@@ -14,8 +14,8 @@ artifacts:
 	@mkdir -p $(ARTIFACT_DIR)/linux_amd64 $(ARTIFACT_DIR)/linux_arm64
 	@for arch in amd64 arm64; do \
 	  echo "building helper/remote for linux/$$arch"; \
-	  CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags "-s -w" -o /tmp/relaycat-helper-$$arch ./cmd/relaycat-helper || exit 1; \
-	  CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -ldflags "-s -w" -o /tmp/relaycat-remote-$$arch ./cmd/relaycat-remote || exit 1; \
+	  CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o /tmp/relaycat-helper-$$arch ./cmd/relaycat-helper || exit 1; \
+	  CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o /tmp/relaycat-remote-$$arch ./cmd/relaycat-remote || exit 1; \
 	  gzip -n -9 -c /tmp/relaycat-helper-$$arch > $(ARTIFACT_DIR)/linux_$$arch/relaycat-helper.gz || exit 1; \
 	  gzip -n -9 -c /tmp/relaycat-remote-$$arch > $(ARTIFACT_DIR)/linux_$$arch/relaycat-remote.gz || exit 1; \
 	  rm -f /tmp/relaycat-helper-$$arch /tmp/relaycat-remote-$$arch; \
