@@ -361,6 +361,96 @@ func (m *Manager) Lock() {
 	}
 }
 
+// VerifyPassword checks a password against the password slot and the currently
+// loaded master key without changing vault state. It is used to re-authenticate
+// when the process is already unlocked but a browser session was lost.
+func (m *Manager) VerifyPassword(ctx context.Context, password string) error {
+	if password == "" {
+		return ErrInvalidCredential
+	}
+	m.mu.RLock()
+	unlocked := m.unlocked
+	var mkCopy []byte
+	if unlocked {
+		mkCopy = append([]byte(nil), m.masterKey...)
+	}
+	m.mu.RUnlock()
+	if !unlocked {
+		return ErrLocked
+	}
+	defer crypto.Zero(mkCopy)
+	slots, err := m.db.ListKeySlots(ctx)
+	if err != nil {
+		return err
+	}
+	pp, ok := m.providers[SlotPassword].(*PasswordProvider)
+	if !ok {
+		return ErrNoPasswordSlot
+	}
+	found := false
+	for _, slot := range slots {
+		if slot.Kind != SlotPassword {
+			continue
+		}
+		found = true
+		candidate, err := pp.Unwrap(ctx, UnwrapRequest{SlotID: slot.ID, Params: slot.Params, WrappedMasterKey: slot.WrappedMasterKey, Password: password})
+		if err != nil {
+			if errors.Is(err, ErrInvalidCredential) {
+				continue
+			}
+			return err
+		}
+		same := len(candidate) == len(mkCopy) && subtle.ConstantTimeCompare(candidate, mkCopy) == 1
+		crypto.Zero(candidate)
+		if same {
+			return nil
+		}
+	}
+	if !found {
+		return ErrNoPasswordSlot
+	}
+	return ErrInvalidCredential
+}
+
+// VerifySlot checks a non-password unlock method against the currently loaded
+// master key without changing vault state.
+func (m *Manager) VerifySlot(ctx context.Context, slotID, secret string) error {
+	m.mu.RLock()
+	unlocked := m.unlocked
+	var mkCopy []byte
+	if unlocked {
+		mkCopy = append([]byte(nil), m.masterKey...)
+	}
+	m.mu.RUnlock()
+	if !unlocked {
+		return ErrLocked
+	}
+	defer crypto.Zero(mkCopy)
+	slot, err := m.db.GetKeySlot(ctx, slotID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			return ErrSlotNotFound
+		}
+		return err
+	}
+	if slot.Kind == SlotPassword {
+		return ErrUnsupportedSlot
+	}
+	provider, ok := m.providers[slot.Kind]
+	if !ok {
+		return ErrUnsupportedSlot
+	}
+	candidate, err := provider.Unwrap(ctx, UnwrapRequest{SlotID: slot.ID, Params: slot.Params, WrappedMasterKey: slot.WrappedMasterKey, Secret: secret})
+	if err != nil {
+		return err
+	}
+	defer crypto.Zero(candidate)
+	if len(candidate) != len(mkCopy) || subtle.ConstantTimeCompare(candidate, mkCopy) != 1 {
+		return ErrInvalidCredential
+	}
+	return nil
+}
+
 // ChangePassword re-wraps the existing master key with a new password-derived
 // KEK. It never re-encrypts business records. The current password must be
 // verified against the existing password slot.

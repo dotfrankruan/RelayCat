@@ -52,6 +52,7 @@ type Server struct {
 	Arch               string     `json:"arch"`
 	Systemd            bool       `json:"systemd"`
 	SudoConfirmed      bool       `json:"sudo_confirmed"`
+	InitialIsRoot      bool       `json:"initial_is_root,omitempty"`
 	Method             string     `json:"method"`
 	ProxyPort          int        `json:"proxy_port"`
 	ServerPSK          string     `json:"server_psk"`
@@ -251,6 +252,7 @@ type TaskInfo struct {
 	ServerID     string         `json:"server_id,omitempty"`
 	DeviceID     string         `json:"device_id,omitempty"`
 	CredentialID string         `json:"credential_id,omitempty"`
+	Action       string         `json:"action,omitempty"`
 	Status       string         `json:"status"`
 	Message      string         `json:"message,omitempty"`
 	Error        string         `json:"error,omitempty"`

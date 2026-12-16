@@ -47,7 +47,7 @@ fuzz:
 	go test -run=^$$ -fuzz=FuzzParseServerConfig -fuzztime=10s ./internal/singbox
 	go test -run=^$$ -fuzz=FuzzDecodeRequest -fuzztime=10s ./internal/protocol
 	go test -run=^$$ -fuzz=FuzzDecodeParams -fuzztime=10s ./internal/protocol
-	go test -run=^$$ -fuzz=FuzzParseMihomo -fuzztime=10s ./internal/export
+	go test -run=^$$ -fuzz=FuzzParseSSURI -fuzztime=10s ./internal/export
 
 clean:
 	rm -rf bin
