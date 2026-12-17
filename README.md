@@ -59,7 +59,7 @@
                               ┌────────────────────────▼───────────────────────┐
                               │ 被管理 Linux 服务器（systemd）                  │
                               │                                                │
-                              │  sshd :2200/22（不改动现有配置）                 │
+                              │  sshd :22（或既有自定义端口）                 │
                               │   └─ relaycat 账户（密码锁定，仅允许该专用密钥）   │
                               │       authorized_keys:                         │
                               │       restrict,command="/usr/local/libexec/    │
@@ -110,7 +110,7 @@
 
 | 角色 | 平台 | 说明 |
 | --- | --- | --- |
-| 管理客户端 | macOS arm64 | 主要平台；默认 CGO 开启时 Secure Enclave Slot 可用（需要已登录且未锁屏的本地图形会话） |
+| 管理客户端 | macOS arm64 | 主要平台；默认 CGO 开启时 Secure Enclave Slot 可用（需要已登录且未锁屏的本地图形会话；每次解锁需要 Touch ID 或系统登录密码确认） |
 | 管理客户端 | Linux amd64 / arm64 | 纯 Go 静态构建（`CGO_ENABLED=0`），Secure Enclave 显示为不可用并说明原因 |
 | 被管理服务器 | Linux amd64 / arm64 + systemd + OpenSSH | 主要支持 Debian/Ubuntu 等现代 systemd 发行版；需要 `base64`、`gzip`、`systemctl`、`visudo`、`sudo`、`useradd`、`groupadd` |
 
@@ -189,7 +189,7 @@ relaycat export  [--data-dir DIR] --device NAME_OR_ID [--format mihomo|surge|sip
 - **Key Slots**：每个解锁方式独立包装同一个 Master Key，存储于 `key_slots` 表：
   - **Password Slot（完整实现）**：Argon2id 派生 256-bit KEK（每次新建/修改密码都使用新鲜 16 字节盐），`XChaCha20-Poly1305` 包装 Master Key。启动时由 `crypto/calibrate` 测量设备性能选择 time cost（内存 64 MiB、4 lanes、time 2..10，当前开发机记录为 time=10），并将算法、time、memory、threads、key_len、salt 存入槽位 JSON，便于审计与跨设备解锁。
   - **YubiKey Slot**：使用 YubiKey OTP 槽位 2 的 HMAC-SHA1 challenge-response 作为硬件 PRF。随机 32 字节 challenge 经 `ykman otp calculate 2` 在 YubiKey 内计算，160-bit 响应经 HKDF-SHA256 扩展为 KEK 再包装 Master Key。**RelayCat 不会写入或修改 YubiKey 配置**；用户需预先配置 `ykman otp chalresp --generate --touch 2`。运行时能力检测检查 `ykman` 与设备是否存在，缺失时明确显示原因。
-  - **macOS Secure Enclave Slot**：在 Secure Enclave 内创建不可导出的 P-256 密钥（非持久化硬件密钥令牌 `toid` 只保存在槽位参数中，不依赖钥匙串授权/描述文件）。包装时以临时软件 P-256 密钥与 Enclave 公钥做 ECDH，HKDF-SHA256 派生 KEK 包装 Master Key；解锁时用 `SecKeyCreateWithData` 由硬件令牌恢复密钥并调用 `SecKeyCopyKeyExchangeResult` 在 Secure Enclave 内完成 ECDH。**不依赖、也不要求存储 ECDSA P-521 SSH 私钥**。若当前 Mac 无 Secure Enclave 或登录会话锁定（例如 `OSStatus -25308`）、或二进制不是 macOS + CGO 构建，能力检测会如实返回不可用及原因。
+  - **macOS Secure Enclave Slot（UserPresence）**：在 Secure Enclave 内创建不可导出的 P-256 密钥（非持久化硬件密钥令牌 `toid` 只保存在槽位参数中，不依赖钥匙串授权/描述文件），访问控制为 `kSecAccessControlPrivateKeyUsage | kSecAccessControlUserPresence`。包装时以临时软件 P-256 密钥与 Enclave 公钥做 ECDH，HKDF-SHA256 派生 KEK 包装 Master Key；**每次解锁**时通过 `LAContext`（`kSecUseAuthenticationContext`，禁用 Touch ID 复用窗口）恢复硬件密钥并调用 `SecKeyCopyKeyExchangeResult` 在 Secure Enclave 内完成 ECDH，系统会要求 **Touch ID 或 macOS 登录密码**确认。关闭交互的自动化测试可证明硬件拒绝静默操作（`User interaction required`）。**不依赖、也不要求存储 ECDSA P-521 SSH 私钥**。若当前 Mac 无 Secure Enclave 或登录会话锁定（例如 `OSStatus -25308`）、或二进制不是 macOS + CGO 构建，能力检测会如实返回不可用及原因（能力探测使用不带 UserPresence 的一次性探测密钥，不会弹出验证框）。
   - **Recovery Slot（可选）**：生成随机 256-bit 恢复码（`RC1-XXXX-…`），仅在注册时显示一次；HKDF-SHA256 派生 KEK 包装 Master Key。
 - **记录加密**：所有实体（`server`、`ssh_key`、`device`、`credential`、`config_version`、`task`、`setting`）以 `XChaCha20-Poly1305` 加密后存入 `records` 表。每次加密使用 `crypto/rand` 生成的 192-bit 新鲜 nonce；密文布局 `version(1) || nonce(24) || ciphertext || tag(16)`。
 - **AAD 绑定**：记录 AAD 为 `relaycat:record:v1:<record_type>:<record_id>`，槽位包装 AAD 为 `relaycat:vault:slot:v1:<slot_id>`，防止跨记录/跨类型/跨槽位密文替换。记录 ID 只允许 `[A-Za-z0-9_.-]`，类型只允许 `[a-z_]`。
@@ -456,7 +456,7 @@ make fuzz               # 各 Fuzz 目标 10 秒
 覆盖要点：
 
 - **加密**：XChaCha20-Poly1305 加解密、随机 nonce 唯一性、错误密钥/AAD、逐区域篡改截断、Argon2id 确定性/参数边界/标定、HKDF、内存擦除辅助函数。
-- **Vault**：默认锁定、错误密码、锁定回调、密文 AAD 替换、数据库不出现明文、修改密码只重包装（业务记录密文不变）、Recovery/YubiKey（HMAC-SHA1 响应模拟）/Secure Enclave（可用时真实硬件）槽位、最后槽位保护、能力不可用原因。
+- **Vault**：默认锁定、错误密码、锁定回调、密文 AAD 替换、数据库不出现明文、修改密码只重包装（业务记录密文不变）、Recovery/YubiKey（HMAC-SHA1 响应模拟）/Secure Enclave（可用时真实硬件；`UserPresence` 策略与关闭交互时被硬件拒绝的验证；真实 Touch ID 交互解锁可通过 `RELAYCAT_TEST_SE_UNLOCK=1` 手动启用）槽位、最后槽位保护、能力不可用原因。
 - **数据库**：从零迁移、v1→最新升级、幂等、拒绝新版本/降级、审计排序与游标、文件权限、备份快照。
 - **SSH**：固定 Host Key、匹配/变化检测、捕获探测指纹、认证失败不泄露指纹、ECDSA P-521 独立密钥、Agent 空/有密钥、地址/端口/用户名注入校验。
 - **引导**：脚本包含 restrict/forced command/sudoers 精确规则/沙箱单元且不触碰 sshd 配置；非法输入拒绝；通过真实 SSH 通道的引导流程测试。
@@ -473,7 +473,7 @@ make fuzz               # 各 Fuzz 目标 10 秒
 ## 已知限制
 
 - **YubiKey 硬件实机验证未完成**：Provider 通过 `ykman otp calculate` 完成真实硬件 HMAC-SHA1 challenge-response + HKDF 包装，并用模拟 ykman 响应测试；开发环境没有物理 YubiKey，无法做硬件实机验收。能力检测会如实显示 `未检测到 YubiKey`。
-- **Secure Enclave 依赖会话状态**：在开发机已实测通过真实 Secure Enclave 槽位注册/锁定/解锁；当 macOS 登录会话锁屏/未激活图形会话时，`SecKeyCreateRandomKey` 返回 `OSStatus -25308`，RelayCat 会如实显示不可用。Secure Enclave 令牌不可跨机器迁移。
+- **Secure Enclave 依赖会话状态与 UserPresence**：槽位使用真实 Secure Enclave P-256 密钥令牌 + ECDH，并强制 `UserPresence`：每次解锁都会要求 Touch ID 或 macOS 登录密码确认（禁用 Touch ID 复用窗口）。自动化测试在关闭交互上下文时验证硬件返回 `User interaction required`；真实 Touch ID/密码弹窗需要人工在场确认，可通过 `RELAYCAT_TEST_SE_UNLOCK=1` 运行交互测试。当 macOS 登录会话锁屏/未激活图形会话时，Secure Enclave 可能返回 `OSStatus -25308`，RelayCat 会如实显示不可用。Secure Enclave 令牌不可跨机器迁移；升级前注册的未启用 UserPresence 的旧槽位会被拒绝并提示重新注册。
 - **Linux 构建不提供 Secure Enclave**：`CGO_ENABLED=0` 静态构建中该能力明确报告仅 macOS + CGO 可用。
 - **单个密码槽位**：密码修改是替换现有密码槽位；额外解锁方式通过 YubiKey / Secure Enclave / Recovery 槽位添加。
 - **YubiKey 槽位仅支持 OTP 槽位 2 的 HMAC-SHA1 challenge-response**，不自动配置 YubiKey。
@@ -490,7 +490,7 @@ make fuzz               # 各 Fuzz 目标 10 秒
 
 ## 验收记录
 
-真实测试服务器 `test-server` 的完整验收步骤、结果与产物位置记录在 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。测试账号与限制记录在 [TASKS.md](TASKS.md)。
+真实测试服务器的脱敏验收步骤与结果记录在 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。未完成事项与限制记录在 [TASKS.md](TASKS.md)。
 
 ## 许可证
 

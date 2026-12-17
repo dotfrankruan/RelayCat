@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -443,13 +444,51 @@ func TestSecureEnclaveCapabilityIsHonestAndSlotWorksWhenAvailable(t *testing.T) 
 	if err := m.SealJSON(ctx, "server", "se-test", map[string]string{"k": "v"}); err != nil {
 		t.Fatal(err)
 	}
-	m.Lock()
-	if err := m.UnlockSlot(ctx, res.Slot.ID, ""); err != nil {
-		t.Fatalf("secure enclave unlock failed: %v", err)
+	// Verify the stored slot params record the UserPresence policy.
+	slotRow, err := m.db.GetKeySlot(ctx, res.Slot.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var out map[string]string
-	if err := m.OpenJSON(ctx, "server", "se-test", &out); err != nil || out["k"] != "v" {
-		t.Fatalf("record after enclave unlock = %v, %v", out, err)
+	var sp enclaveSlotParams
+	if err := json.Unmarshal(slotRow.Params, &sp); err != nil || !sp.UserPresence {
+		t.Fatalf("Secure Enclave slot params missing user_presence policy: %s", string(slotRow.Params))
+	}
+	m.Lock()
+
+	// Non-interactive enforcement check: with interaction disabled the Secure
+	// Enclave private-key operation must fail immediately (errSecInteractionNotAllowed)
+	// rather than silently deriving the shared secret. This proves the
+	// UserPresence access control is enforced by the system, without needing a
+	// physical Touch ID interaction in automated tests.
+	provider := m.providers[SlotSecureEnclave].(*secureEnclaveProvider)
+	req := UnwrapRequest{SlotID: slotRow.ID, Params: slotRow.Params, WrappedMasterKey: slotRow.WrappedMasterKey}
+	if mk, err := provider.unwrapWithInteraction(req, false); err == nil {
+		crypto.Zero(mk)
+		t.Fatal("Secure Enclave operation succeeded with interaction disabled; UserPresence is not enforced")
+	} else {
+		t.Logf("non-interactive Secure Enclave operation correctly refused: %v", err)
+	}
+
+	if os.Getenv("RELAYCAT_TEST_SE_UNLOCK") == "1" {
+		// Interactive test: requires the user to approve Touch ID / macOS login
+		// password for the Secure Enclave prompt.
+		if err := m.UnlockSlot(ctx, res.Slot.ID, ""); err != nil {
+			t.Fatalf("interactive secure enclave unlock failed: %v", err)
+		}
+		var out map[string]string
+		if err := m.OpenJSON(ctx, "server", "se-test", &out); err != nil || out["k"] != "v" {
+			t.Fatalf("record after enclave unlock = %v, %v", out, err)
+		}
+	} else {
+		// Automated tests avoid prompting for Touch ID; unlock via password to
+		// finish cleanup and verify records are still readable.
+		if err := m.UnlockPassword(ctx, testPassword); err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]string
+		if err := m.OpenJSON(ctx, "server", "se-test", &out); err != nil || out["k"] != "v" {
+			t.Fatalf("record after password unlock = %v, %v", out, err)
+		}
 	}
 	if err := m.RemoveSlot(ctx, res.Slot.ID); err != nil {
 		t.Fatalf("remove secure enclave slot: %v", err)

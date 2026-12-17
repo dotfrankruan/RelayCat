@@ -13,7 +13,7 @@
 - [x] Key Slot 接口；Password Slot 完整实现；修改密码仅重包装 Master Key（密文不变测试）
 - [x] Recovery Slot（随机 256-bit 恢复码，仅显示一次）
 - [x] YubiKey Slot（`ykman` HMAC-SHA1 challenge-response + HKDF；不修改 YubiKey；能力检测；fake runner 单元测试）
-- [x] macOS Secure Enclave Slot（真实 Secure Enclave P-256 硬件密钥令牌 + ECDH + HKDF；可用时实测通过）
+- [x] macOS Secure Enclave Slot（真实 Secure Enclave P-256 硬件密钥令牌 + ECDH + HKDF；`UserPresence` 访问控制要求每次解锁 Touch ID/系统登录密码；关闭交互时硬件拒绝的自动化验证通过；真实交互测试需人工确认）
 - [x] 添加/撤销/替换解锁方式；禁止删除最后一个 Key Slot
 - [x] Vault 默认锁定、锁定清除内存密钥与会话、空闲自动锁定
 - [x] 加密/篡改/AAD 替换/错误密码/KDF/Vault 锁状态/数据库迁移测试
@@ -27,7 +27,7 @@
 - [x] `relaycat-remote` forced command 处理程序 + root 持有 `relaycat-helper` + sudoers 精确单命令规则
 - [x] 引导脚本：`relaycat`/`relaycat-sb` 账户、authorized_keys `restrict,command=`、sudoers、systemd 单元、ownership marker；不修改 sshd/防火墙/现有管理员
 - [x] 参数严格校验与注入/穿越测试；protocol/helper/ssh/bootstrap 测试
-- [x] 真实服务器 `test-server` 引导与受限权限验证
+- [x] 真实 Linux 测试服务器引导与受限权限验证（验收记录已脱敏）
 
 ## Phase 3 — sing-box 部署与 SS2022 用户管理
 
@@ -66,8 +66,8 @@
 - [x] README.md（介绍、架构、编译、使用、平台、安全/威胁模型、Vault、SSH 权限、备份恢复、部署卸载、已知限制）
 - [x] SECURITY.md（本地管理员攻击者边界、被攻陷远程服务器、SS2022 无前向保密、运行期内存读取、导出明文保护、漏洞报告）
 - [x] `go test ./...`、`go test -race ./...`、`go vet ./...`、Fuzz 种子与短时 Fuzz（见最终验证）
-- [ ] [!] YubiKey 实机验收：需要物理 YubiKey + 已安装的 `ykman` + 预配置 OTP 槽位 2（开发机无硬件；代码与模拟测试完成，运行时检测如实显示未检测到）
-- [ ] [!] Secure Enclave 在开发机锁屏/未激活 GUI 会话时返回 OSStatus -25308；活跃图形会话下实测通过。后续可评估使用持久化/已授权密钥链项以支持后台/无 GUI 场景（当前选择无需 entitlement 的非持久化硬件密钥令牌方案）
+- [ ] [!] YubiKey 实机解锁验收：需要用户触摸 YubiKey 完成真实注册 + 解锁；代码、能力检测与模拟 ykman 测试完成，未修改 YubiKey 配置
+- [ ] [!] Secure Enclave 真实 Touch ID / 系统密码弹窗的人工交互验收：硬件 `UserPresence` 拒绝静默操作的自动化验证已通过；可用 `RELAYCAT_TEST_SE_UNLOCK=1 go test ./internal/vault -run TestSecureEnclave -v` 在有人值守时验证。锁屏/未激活 GUI 会话时返回 OSStatus -25308 属系统限制
 - [ ] 手动历史版本回滚 UI/API：当前仅自动回滚失败部署，并提供按 Vault 当前状态「重新部署」；`config.rollback` 在 helper 层实现。未提供任意旧版本回滚以避免密钥/撤销状态与 Vault 不一致
 - [ ] E2E 验证覆盖所有活跃 SIP023 用户（当前验证排序最前的活跃用户；真实验收已独立验证两设备）
 - [ ] 发布构建签名/可复现构建与 GitHub Release 流程（当前只有本地 `make build`）

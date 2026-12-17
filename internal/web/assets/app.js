@@ -467,7 +467,7 @@
     const hwBox = h("div", { class: "stack-sm" },
       h("div", { class: "strong small" }, "同时注册硬件解锁方式（推荐）"),
       h("div", { class: "hint" }, "RelayCat 会先创建密码槽位作为应急后备，并在同一次初始化中把同一个 Master Key 用硬件密钥包装。之后可在「安全设置」中删除密码槽位，只保留硬件解锁。"),
-      hwOption("secure_enclave", seCap, seCheck, "Secure Enclave（本机 Mac 硬件密钥）", "使用 Secure Enclave 内不可导出的 P-256 密钥；无需触摸，仅绑定本机。", "不可用"),
+      hwOption("secure_enclave", seCap, seCheck, "Secure Enclave（本机 Mac 硬件密钥 + Touch ID / 系统密码）", "使用 Secure Enclave 内不可导出的 P-256 密钥；每次解锁都需要 Touch ID 或系统登录密码确认（UserPresence），仅绑定本机。", "不可用"),
       hwOption("yubikey", ykCap, ykCheck, "YubiKey（OTP 槽位 2 的 HMAC-SHA1 challenge-response）", "提交后请在提示时触摸 YubiKey。RelayCat 不会写入或修改 YubiKey 配置。", "不可用"));
     const submitBtn = button("创建本地 Vault 并解锁", "primary btn-block", submit);
     async function submit(e) {
@@ -589,7 +589,7 @@
       const b = h("button", { class: "btn", type: "button", "data-slot-unlock": "1", onclick: () => {
         if (slot.kind === "recovery") { promptRecovery(slot, b); return; }
         if (slot.kind === "yubikey") doUnlock({ method: "slot", slot_id: slot.id }, "请触摸 YubiKey…", b);
-        else doUnlock({ method: "slot", slot_id: slot.id }, "正在请求 Secure Enclave…", b);
+        else doUnlock({ method: "slot", slot_id: slot.id }, "请在 Touch ID 或系统密码提示中确认…", b);
       } }, icon(slot.kind === "secure_enclave" ? "shield" : slot.kind === "yubikey" ? "key" : "lock", 15), h("span", null, label + " · " + (slot.label || slotKindLabel(slot.kind))));
       return b;
     });
@@ -1757,7 +1757,7 @@
         h("div", { class: "row between" }, h("div", { class: "strong" }, capName(kind)), badge(cap.available ? "运行时可用" : "不可用", cap.available ? "success" : "muted")),
         cap.available ? banner("success", null, cap.detail || "硬件能力可用") : banner("warn", "不支持或不可用", cap.reason || "当前平台不支持此解锁方式"),
         kind === "yubikey" ? h("div", { class: "hint" }, "使用前请自行在 YubiKey OTP 槽位 2 配置 HMAC-SHA1 challenge-response（例如 ykman otp chalresp --generate --touch 2）。RelayCat 不会写入或修改你的 YubiKey 配置；注册与解锁需要插入同一支 YubiKey 并触摸。") : null,
-        kind === "secure_enclave" ? h("div", { class: "hint" }, "使用 Secure Enclave 生成不可导出的 P-256 密钥，以 ECDH + HKDF-SHA256 包装主密钥；不需要也不依赖服务器的 ECDSA P-521 SSH 私钥。密钥令牌绑定当前 Mac，无法迁移。") : null,
+        kind === "secure_enclave" ? h("div", { class: "hint" }, "使用 Secure Enclave 生成不可导出的 P-256 密钥，以 ECDH + HKDF-SHA256 包装主密钥；每次解锁需要通过 Touch ID 或系统登录密码确认（UserPresence）。不需要也不依赖服务器的 ECDSA P-521 SSH 私钥；密钥令牌绑定当前 Mac，无法迁移。") : null,
         h("div", { class: "inline-form" }, h("div", { class: "field" }, h("label", null, "槽位标签"), labelInput), btn)));
       return panel;
     }

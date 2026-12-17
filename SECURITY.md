@@ -35,7 +35,7 @@ RelayCat 的设计目标是：在**本机用户账户与会话可信**的前提�
 - SS2022 要求客户端与服务器时间差约在 30 秒内；时间不同步会导致连接失败。
 - **Vault 密码**通过 Argon2id 派生 KEK。Vault 数据库/备份中保存了每个密码槽位的 KDF 参数、盐和包装后的 Master Key；离线攻击者可以对弱密码进行字典/暴力猜测。请使用高熵口令短语（≥12 字符，推荐 5 个以上随机单词）或硬件槽位/恢复码。Argon2id 参数在每台设备首次创建 Vault/修改密码时标定并记录；跨设备解锁使用该槽位记录的参数。
 - **YubiKey 槽位**使用 HMAC-SHA1 challenge-response 作为硬件 PRF，再经 HKDF-SHA256 扩展为 KEK。HMAC-SHA1 在此仅作为 PRF 使用（不用于碰撞抗性/签名）；其 160-bit 输出提供了足够对抗离线猜测的熵，但该方案依赖 YubiKey 固件不自泄露槽位密钥且物理设备不被攻陷。RelayCat 不修改 YubiKey 配置。
-- **Secure Enclave 槽位**依赖 Apple 平台的 Secure Enclave 与 Security.framework 实现；私钥令牌不可导出且绑定当前 Mac 的 Secure Enclave。RelayCat 仅存储硬件包装的密钥令牌与 ECDH 密文。该槽位无法备份/迁移到其他设备；若 Secure Enclave 硬件损坏，只能通过其他已注册槽位解锁。
+- **Secure Enclave 槽位**依赖 Apple 平台的 Secure Enclave、Security.framework 与 LocalAuthentication 实现；私钥令牌不可导出且绑定当前 Mac 的 Secure Enclave。槽位启用 `kSecAccessControlUserPresence`，每次解锁通过 `LAContext` 要求 Touch ID 或 macOS 登录密码确认（禁用 Touch ID 复用），硬件会拒绝未授权交互的私钥操作。RelayCat 仅存储硬件包装的密钥令牌与 ECDH 密文。该槽位无法备份/迁移到其他设备；若 Secure Enclave 硬件损坏，只能通过其他已注册槽位解锁。用户在场并完成系统验证后，本机已解锁会话中的恶意程序仍可能在其后发起操作（本地恶意软件不在防护范围内）。
 - **Recovery 码**为随机 256-bit 值，提供与密码槽位等价（但绕过 Argon2id 慢哈希）的解锁能力；请离线保存，不要与 Vault 备份放在同一位置。
 - **导出配置**是明文秘密（PSK）。任何获得导出文件的客户端都可以连接代理服务器，直到服务器/设备密钥被轮换或该授权被撤销。
 

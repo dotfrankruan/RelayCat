@@ -3,12 +3,21 @@
 package vault
 
 /*
-#cgo LDFLAGS: -framework Security -framework CoreFoundation
+#cgo LDFLAGS: -framework Security -framework CoreFoundation -framework LocalAuthentication -framework Foundation
 #include <Security/Security.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+// Implemented in enclave_userpresence_darwin.m. Uses LocalAuthentication's
+// LAContext so Secure Enclave private-key operations require fresh user
+// presence (Touch ID or the macOS login password).
+extern int rc_enclave_ecdh_user_presence(const uint8_t *token, size_t tokenLen,
+                                         const uint8_t *peerPub, size_t peerLen,
+                                         const char *reason, int allow_interaction,
+                                         uint8_t **secretOut, size_t *secretLen,
+                                         char *errOut, size_t errLen);
 
 static void rc_copy_cferror(CFErrorRef error, const char *prefix, char *buf, size_t bufLen) {
     if (!buf || bufLen == 0) return;
@@ -32,12 +41,18 @@ static void rc_copy_cferror(CFErrorRef error, const char *prefix, char *buf, siz
 // Enclave. No keychain entitlement is required. Only the public key and the
 // hardware-bound key token ("toid") are returned; the private scalar never
 // leaves the Secure Enclave and the token cannot be used to export it.
-static int rc_enclave_make_key(uint8_t **pubOut, size_t *pubLen,
+// When require_presence is non-zero, the access control requires fresh user
+// presence (Touch ID or macOS login password) for every private-key use.
+static int rc_enclave_make_key(int require_presence, uint8_t **pubOut, size_t *pubLen,
                                uint8_t **tokenOut, size_t *tokenLen,
                                char *errOut, size_t errLen) {
     CFErrorRef error = NULL;
+    SecAccessControlCreateFlags flags = kSecAccessControlPrivateKeyUsage;
+    if (require_presence) {
+        flags |= kSecAccessControlUserPresence;
+    }
     SecAccessControlRef access = SecAccessControlCreateWithFlags(kCFAllocatorDefault,
-        kSecAttrAccessibleWhenUnlockedThisDeviceOnly, kSecAccessControlPrivateKeyUsage, &error);
+        kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &error);
     if (!access) {
         rc_copy_cferror(error, "SecAccessControlCreateWithFlags", errOut, errLen);
         if (error) CFRelease(error);
@@ -112,88 +127,12 @@ static int rc_enclave_make_key(uint8_t **pubOut, size_t *pubLen,
 static int rc_probe_enclave(char *errOut, size_t errLen) {
     uint8_t *pub = NULL; size_t pubLen = 0;
     uint8_t *tok = NULL; size_t tokLen = 0;
-    int rc = rc_enclave_make_key(&pub, &pubLen, &tok, &tokLen, errOut, errLen);
+    // Probe creates a throwaway key without UserPresence so capability detection
+    // never triggers an authentication prompt.
+    int rc = rc_enclave_make_key(0, &pub, &pubLen, &tok, &tokLen, errOut, errLen);
     if (pub) free(pub);
     if (tok) free(tok);
     return rc;
-}
-
-static int rc_enclave_reload_key(const uint8_t *token, size_t tokenLen, SecKeyRef *keyOut, char *errOut, size_t errLen) {
-    CFErrorRef error = NULL;
-    CFDataRef tokenData = CFDataCreate(kCFAllocatorDefault, token, (CFIndex)tokenLen);
-    CFDataRef emptyData = CFDataCreate(kCFAllocatorDefault, NULL, 0);
-    const void *keys[] = { kSecAttrKeyType, kSecAttrKeyClass, kSecAttrTokenID, CFSTR("toid") };
-    const void *vals[] = { kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeyClassPrivate, kSecAttrTokenIDSecureEnclave, tokenData };
-    CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    SecKeyRef key = SecKeyCreateWithData(emptyData, attrs, &error);
-    CFRelease(attrs);
-    CFRelease(emptyData);
-    CFRelease(tokenData);
-    if (!key) {
-        rc_copy_cferror(error, "SecKeyCreateWithData", errOut, errLen);
-        if (error) CFRelease(error);
-        return 1;
-    }
-    *keyOut = key;
-    return 0;
-}
-
-static int rc_enclave_public_from_key(SecKeyRef privKey, uint8_t **pubOut, size_t *pubLen, char *errOut, size_t errLen) {
-    CFErrorRef error = NULL;
-    SecKeyRef pubKey = SecKeyCopyPublicKey(privKey);
-    if (!pubKey) { snprintf(errOut, errLen, "SecKeyCopyPublicKey failed"); return 1; }
-    CFDataRef pubData = SecKeyCopyExternalRepresentation(pubKey, &error);
-    CFRelease(pubKey);
-    if (!pubData) {
-        rc_copy_cferror(error, "SecKeyCopyExternalRepresentation(pub)", errOut, errLen);
-        if (error) CFRelease(error);
-        return 1;
-    }
-    CFIndex n = CFDataGetLength(pubData);
-    uint8_t *buf = (uint8_t *)malloc((size_t)n);
-    if (!buf || n <= 0) { if (buf) free(buf); CFRelease(pubData); snprintf(errOut, errLen, "out of memory"); return 1; }
-    memcpy(buf, CFDataGetBytePtr(pubData), (size_t)n);
-    CFRelease(pubData);
-    *pubOut = buf; *pubLen = (size_t)n;
-    return 0;
-}
-
-static int rc_enclave_ecdh(SecKeyRef privKey, const uint8_t *peerPub, size_t peerLen,
-                           uint8_t **secretOut, size_t *secretLen, char *errOut, size_t errLen) {
-    CFErrorRef error = NULL;
-    CFDataRef peerData = CFDataCreate(kCFAllocatorDefault, peerPub, (CFIndex)peerLen);
-    CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(attrs, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom);
-    CFDictionarySetValue(attrs, kSecAttrKeyClass, kSecAttrKeyClassPublic);
-    SecKeyRef peerKey = SecKeyCreateWithData(peerData, attrs, &error);
-    CFRelease(peerData); CFRelease(attrs);
-    if (!peerKey) {
-        rc_copy_cferror(error, "SecKeyCreateWithData(peer)", errOut, errLen);
-        if (error) CFRelease(error);
-        return 1;
-    }
-    CFDictionaryRef params = CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDataRef secret = SecKeyCopyKeyExchangeResult(privKey, kSecKeyAlgorithmECDHKeyExchangeStandard, peerKey, params, &error);
-    CFRelease(params);
-    CFRelease(peerKey);
-    if (!secret) {
-        rc_copy_cferror(error, "SecKeyCopyKeyExchangeResult", errOut, errLen);
-        if (error) CFRelease(error);
-        return 1;
-    }
-    CFIndex n = CFDataGetLength(secret);
-    uint8_t *buf = (uint8_t *)malloc((size_t)n);
-    if (!buf || n <= 0) {
-        if (buf) free(buf);
-        CFRelease(secret);
-        snprintf(errOut, errLen, "out of memory");
-        return 1;
-    }
-    memcpy(buf, CFDataGetBytePtr(secret), (size_t)n);
-    CFRelease(secret);
-    *secretOut = buf;
-    *secretLen = (size_t)n;
-    return 0;
 }
 */
 import "C"
@@ -231,6 +170,7 @@ func (p *secureEnclaveProvider) Kind() string { return SlotSecureEnclave }
 
 type enclaveSlotParams struct {
 	Version         int    `json:"version"`
+	UserPresence    bool   `json:"user_presence"`
 	KeyTokenB64     string `json:"key_token_b64"`
 	EphemeralPubB64 string `json:"ephemeral_pub_b64"`
 	EnclavePubB64   string `json:"enclave_pub_b64"`
@@ -255,7 +195,7 @@ func (p *secureEnclaveProvider) Capability(context.Context) Capability {
 		return cap
 	}
 	cap.Available = true
-	cap.Detail = "使用 Secure Enclave 内不可导出的 P-256 密钥（ECDH + HKDF-SHA256）包装主密钥；仅存储硬件密钥令牌，不依赖钥匙串授权或 SSH 私钥。"
+	cap.Detail = "使用 Secure Enclave 内不可导出的 P-256 密钥（ECDH + HKDF-SHA256）包装主密钥；每次解锁都需要 Touch ID 或系统登录密码确认（UserPresence），仅绑定本机。"
 	return cap
 }
 
@@ -268,7 +208,7 @@ func (p *secureEnclaveProvider) Wrap(ctx context.Context, req WrapRequest) (Wrap
 	var tokOut *C.uint8_t
 	var tokLen C.size_t
 	var errBuf [512]C.char
-	if rc := C.rc_enclave_make_key(&pubOut, &pubLen, &tokOut, &tokLen, &errBuf[0], C.size_t(len(errBuf))); rc != 0 {
+	if rc := C.rc_enclave_make_key(1, &pubOut, &pubLen, &tokOut, &tokLen, &errBuf[0], C.size_t(len(errBuf))); rc != 0 {
 		return WrapResult{}, fmt.Errorf("%w: 创建 Secure Enclave 密钥失败：%s", ErrHardwareUnavailable, C.GoString(&errBuf[0]))
 	}
 	enclavePub := C.GoBytes(unsafe.Pointer(pubOut), C.int(pubLen))
@@ -300,6 +240,7 @@ func (p *secureEnclaveProvider) Wrap(ctx context.Context, req WrapRequest) (Wrap
 	}
 	params, err := mustJSON(enclaveSlotParams{
 		Version:         1,
+		UserPresence:    true,
 		KeyTokenB64:     base64.StdEncoding.EncodeToString(keyToken),
 		EphemeralPubB64: base64.StdEncoding.EncodeToString(ephemeral.PublicKey().Bytes()),
 		EnclavePubB64:   base64.StdEncoding.EncodeToString(enclavePub),
@@ -310,14 +251,27 @@ func (p *secureEnclaveProvider) Wrap(ctx context.Context, req WrapRequest) (Wrap
 	return WrapResult{
 		Params:           params,
 		WrappedMasterKey: wrapped,
-		Notice:           "Secure Enclave 槽位已注册。硬件密钥受本机 Secure Enclave 保护，无法导出或迁移到其他设备。",
+		Notice:           "Secure Enclave 槽位已注册（UserPresence）。每次解锁都需要通过 Touch ID 或系统登录密码确认；硬件密钥受本机 Secure Enclave 保护，无法导出或迁移。",
 	}, nil
 }
 
+// Unwrap requires fresh user presence (Touch ID or macOS login password) via
+// LocalAuthentication before the Secure Enclave performs the private-key ECDH.
 func (p *secureEnclaveProvider) Unwrap(ctx context.Context, req UnwrapRequest) ([]byte, error) {
+	return p.unwrapWithInteraction(req, true)
+}
+
+// unwrapWithInteraction is Unwrap with an explicit interaction switch. Setting
+// allowInteraction to false is used by tests to prove that the hardware access
+// control actually enforces UserPresence (the operation must fail immediately
+// with an interaction-not-allowed error instead of succeeding silently).
+func (p *secureEnclaveProvider) unwrapWithInteraction(req UnwrapRequest, allowInteraction bool) ([]byte, error) {
 	var params enclaveSlotParams
 	if err := json.Unmarshal(req.Params, &params); err != nil || params.Version != 1 {
 		return nil, ErrCorruptSlot
+	}
+	if !params.UserPresence {
+		return nil, fmt.Errorf("%w: 旧版 Secure Enclave 槽位未启用 UserPresence，请撤销后重新注册", ErrHardwareUnavailable)
 	}
 	keyToken, err := base64.StdEncoding.DecodeString(params.KeyTokenB64)
 	if err != nil || len(keyToken) == 0 || len(keyToken) > 8192 {
@@ -327,16 +281,20 @@ func (p *secureEnclaveProvider) Unwrap(ctx context.Context, req UnwrapRequest) (
 	if err != nil || len(ephemeralPub) != 65 {
 		return nil, ErrCorruptSlot
 	}
-	var privKey C.SecKeyRef
-	var errBuf [512]C.char
-	if rc := C.rc_enclave_reload_key((*C.uint8_t)(unsafe.Pointer(&keyToken[0])), C.size_t(len(keyToken)), &privKey, &errBuf[0], C.size_t(len(errBuf))); rc != 0 {
-		return nil, fmt.Errorf("%w: 无法恢复 Secure Enclave 硬件密钥：%s", ErrHardwareUnavailable, C.GoString(&errBuf[0]))
+	reason := C.CString("解锁 RelayCat Vault（Secure Enclave）")
+	defer C.free(unsafe.Pointer(reason))
+	allow := C.int(0)
+	if allowInteraction {
+		allow = 1
 	}
-	defer C.CFRelease(C.CFTypeRef(privKey))
 	var secretOut *C.uint8_t
 	var secretLen C.size_t
-	if rc := C.rc_enclave_ecdh(privKey, (*C.uint8_t)(unsafe.Pointer(&ephemeralPub[0])), C.size_t(len(ephemeralPub)), &secretOut, &secretLen, &errBuf[0], C.size_t(len(errBuf))); rc != 0 {
-		return nil, fmt.Errorf("%w: Secure Enclave ECDH 失败：%s", ErrHardwareUnavailable, C.GoString(&errBuf[0]))
+	var errBuf [512]C.char
+	if rc := C.rc_enclave_ecdh_user_presence(
+		(*C.uint8_t)(unsafe.Pointer(&keyToken[0])), C.size_t(len(keyToken)),
+		(*C.uint8_t)(unsafe.Pointer(&ephemeralPub[0])), C.size_t(len(ephemeralPub)),
+		reason, allow, &secretOut, &secretLen, &errBuf[0], C.size_t(len(errBuf))); rc != 0 {
+		return nil, fmt.Errorf("%w: Secure Enclave 用户验证失败或已取消：%s", ErrHardwareUnavailable, C.GoString(&errBuf[0]))
 	}
 	shared := C.GoBytes(unsafe.Pointer(secretOut), C.int(secretLen))
 	C.free(unsafe.Pointer(secretOut))

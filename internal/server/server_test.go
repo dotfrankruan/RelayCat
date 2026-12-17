@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -770,17 +771,32 @@ func TestSetupCanRegisterHardwareSlot(t *testing.T) {
 		if slot["kind"] != "secure_enclave" || slot["slot_id"] == "" {
 			t.Fatalf("unexpected hardware slot: %+v", slot)
 		}
-		// Lock and unlock using only the newly registered Secure Enclave slot.
+		// Lock and confirm the new slot is exposed as an unlock method.
 		rec = e.do(e.client, http.MethodPost, "/api/vault/lock", map[string]any{}, reqOpts{})
 		if rec.Code != 200 {
 			t.Fatalf("lock status=%d", rec.Code)
 		}
-		rec = e.do(nil, http.MethodPost, "/api/vault/unlock", map[string]any{"method": "slot", "slot_id": slot["slot_id"]}, reqOpts{})
-		if rec.Code != 200 {
-			t.Fatalf("hardware unlock status=%d body=%s", rec.Code, rec.Body.String())
+		rec = e.do(nil, http.MethodGet, "/api/vault/unlock-methods", nil, reqOpts{})
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), slot["slot_id"].(string)) {
+			t.Fatalf("hardware slot missing from unlock methods: %d %s", rec.Code, rec.Body.String())
 		}
-		if !e.vault.IsUnlocked() {
-			t.Fatal("vault not unlocked by Secure Enclave slot")
+		if os.Getenv("RELAYCAT_TEST_SE_UNLOCK") == "1" {
+			// Interactive hardware unlock requires approving the Touch ID /
+			// macOS login-password prompt, so it is opt-in for live testing.
+			rec = e.do(nil, http.MethodPost, "/api/vault/unlock", map[string]any{"method": "slot", "slot_id": slot["slot_id"]}, reqOpts{})
+			if rec.Code != 200 {
+				t.Fatalf("hardware unlock status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if !e.vault.IsUnlocked() {
+				t.Fatal("vault not unlocked by Secure Enclave slot")
+			}
+		} else {
+			// Automated tests avoid the interactive prompt; unlock with the
+			// password slot to verify the vault remains usable.
+			rec = e.do(nil, http.MethodPost, "/api/vault/unlock", map[string]any{"method": "password", "password": testVaultPassword}, reqOpts{})
+			if rec.Code != 200 {
+				t.Fatalf("password unlock after hardware setup status=%d body=%s", rec.Code, rec.Body.String())
+			}
 		}
 	} else {
 		if len(slotsAdded) != 0 || len(warnings) != 1 {
