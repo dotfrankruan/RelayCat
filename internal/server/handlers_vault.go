@@ -58,8 +58,10 @@ func (s *Server) sessionPayload(ctx context.Context, csrf string) map[string]any
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Password string `json:"password"`
-		Confirm  string `json:"confirm"`
+		Password              string `json:"password"`
+		Confirm               string `json:"confirm"`
+		RegisterSecureEnclave bool   `json:"register_secure_enclave"`
+		RegisterYubiKey       bool   `json:"register_yubikey"`
 	}
 	if err := decodeJSONBody(w, r, &req, maxAuthBody); err != nil {
 		s.failDecode(w, err)
@@ -87,6 +89,38 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.limiter.Reset()
 	s.touch()
+	// Optional hardware unlock methods can be registered immediately after the
+	// initial password slot is created. Failures (for example no YubiKey touch
+	// within the timeout) never invalidate the newly created password slot; they
+	// are returned as explicit warnings so the user can retry from Security.
+	type hardwareOutcome struct {
+		Kind   string `json:"kind"`
+		Name   string `json:"name"`
+		SlotID string `json:"slot_id"`
+		Label  string `json:"label"`
+		Notice string `json:"notice,omitempty"`
+	}
+	hardware := []hardwareOutcome{}
+	warnings := []string{}
+	register := func(kind, label, display string) {
+		hctx, cancel := context.WithTimeout(r.Context(), 55*time.Second)
+		defer cancel()
+		res, addErr := s.Vault.AddSlot(hctx, kind, label)
+		if addErr != nil {
+			msg := display + " 注册失败：" + addErr.Error()
+			warnings = append(warnings, msg)
+			s.Audit.Log(r.Context(), "vault.slot_add", "vault", kind, "failure", map[string]any{"kind": kind, "phase": "setup"})
+			return
+		}
+		hardware = append(hardware, hardwareOutcome{Kind: kind, Name: display, SlotID: res.Slot.ID, Label: res.Slot.Label, Notice: res.Notice})
+		s.Audit.Log(r.Context(), "vault.slot_added", "vault", res.Slot.ID, "success", map[string]any{"kind": kind, "label": res.Slot.Label, "phase": "setup"})
+	}
+	if req.RegisterSecureEnclave {
+		register(vault.SlotSecureEnclave, "内置 Secure Enclave", "Secure Enclave")
+	}
+	if req.RegisterYubiKey {
+		register(vault.SlotYubiKey, "YubiKey", "YubiKey")
+	}
 	if s.Tasks != nil {
 		_ = s.Tasks.Load(r.Context())
 	}
@@ -96,9 +130,11 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, r, token)
-	s.Audit.Log(r.Context(), "vault.initialized", "vault", "local", "success", nil)
+	s.Audit.Log(r.Context(), "vault.initialized", "vault", "local", "success", map[string]any{"hardware_slots": len(hardware), "hardware_warnings": len(warnings)})
 	payload := s.sessionPayload(r.Context(), sess.CSRF)
 	payload["created"] = true
+	payload["hardware_slots"] = hardware
+	payload["hardware_warnings"] = warnings
 	writeJSON(w, http.StatusCreated, payload)
 }
 

@@ -53,6 +53,7 @@
 - [x] 任务队列：持久化、并发上限 2、失败/回滚状态、Panic 捕获、重启中断标记
 - [x] CLI：`serve`、`version`、`doctor`、`backup`、`restore`，另实现 `export`（0600 文件 + EXPORT 确认）；`serve`/`restore` 数据目录排他锁
 - [x] 真实浏览器验收 Dashboard 页面渲染、解锁、导出弹窗与无 JS 错误
+- [x] 首次初始化时可选同时注册 Secure Enclave / YubiKey 硬件槽位（无需先解锁再配置；注册失败作为显式警告返回且不影响密码槽位）
 
 ## Phase 5 — 实际服务器集成测试与故障回滚
 

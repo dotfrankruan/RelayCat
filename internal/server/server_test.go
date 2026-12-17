@@ -731,6 +731,69 @@ func TestChangePasswordAndSlotAPIs(t *testing.T) {
 	}
 }
 
+func TestSetupCanRegisterHardwareSlot(t *testing.T) {
+	e := newTestEnv(t)
+	// Capability probe is public before initialization.
+	rec := e.do(nil, http.MethodGet, "/api/vault/unlock-methods", nil, reqOpts{})
+	if rec.Code != 200 {
+		t.Fatalf("unlock-methods status=%d", rec.Code)
+	}
+	methods := decodeMap(t, rec)
+	seAvailable := false
+	for _, raw := range methods["capabilities"].([]any) {
+		cm := raw.(map[string]any)
+		if cm["kind"] == "secure_enclave" && cm["available"] == true {
+			seAvailable = true
+		}
+	}
+	rec = e.do(nil, http.MethodPost, "/api/vault/setup", map[string]any{
+		"password": testVaultPassword, "confirm": testVaultPassword,
+		"register_secure_enclave": true, "register_yubikey": false,
+	}, reqOpts{})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup with hardware status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == auth.SessionCookieName {
+			e.client.cookie = ck
+		}
+	}
+	out := decodeMap(t, rec)
+	e.client.csrf, _ = out["csrf_token"].(string)
+	slotsAdded, _ := out["hardware_slots"].([]any)
+	warnings, _ := out["hardware_warnings"].([]any)
+	if seAvailable {
+		if len(slotsAdded) != 1 || len(warnings) != 0 {
+			t.Fatalf("expected Secure Enclave slot: added=%v warnings=%v", slotsAdded, warnings)
+		}
+		slot := slotsAdded[0].(map[string]any)
+		if slot["kind"] != "secure_enclave" || slot["slot_id"] == "" {
+			t.Fatalf("unexpected hardware slot: %+v", slot)
+		}
+		// Lock and unlock using only the newly registered Secure Enclave slot.
+		rec = e.do(e.client, http.MethodPost, "/api/vault/lock", map[string]any{}, reqOpts{})
+		if rec.Code != 200 {
+			t.Fatalf("lock status=%d", rec.Code)
+		}
+		rec = e.do(nil, http.MethodPost, "/api/vault/unlock", map[string]any{"method": "slot", "slot_id": slot["slot_id"]}, reqOpts{})
+		if rec.Code != 200 {
+			t.Fatalf("hardware unlock status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if !e.vault.IsUnlocked() {
+			t.Fatal("vault not unlocked by Secure Enclave slot")
+		}
+	} else {
+		if len(slotsAdded) != 0 || len(warnings) != 1 {
+			t.Fatalf("unavailable Secure Enclave should yield explicit warning: added=%v warnings=%v", slotsAdded, warnings)
+		}
+		// Password slot still works after optional hardware registration failure.
+		rec = e.do(e.client, http.MethodGet, "/api/session", nil, reqOpts{})
+		if rec.Code != 200 {
+			t.Fatalf("session after setup with hardware warning status=%d", rec.Code)
+		}
+	}
+}
+
 func TestAutoLockAndSettingsAPI(t *testing.T) {
 	e := newTestEnv(t)
 	e.setup(testVaultPassword)

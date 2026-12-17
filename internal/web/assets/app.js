@@ -444,10 +444,31 @@
     return h("div", { class: "lock-wrap" }, h("div", { class: "lock-card" }, hero, side));
   }
 
-  function renderSetup() {
+  async function renderSetup(prefetched) {
+    let caps = [];
+    try {
+      const methods = prefetched || await rawApi("GET", "/api/vault/unlock-methods");
+      if (methods.initialized) { await renderLock(); return; }
+      caps = methods.capabilities || [];
+    } catch (e) { caps = []; }
+    const capByKind = Object.fromEntries(caps.map((c) => [c.kind, c]));
     const errBox = errorBox();
     const pw = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: "至少 12 个字符", maxlength: 256 });
     const confirm = h("input", { class: "input", type: "password", autocomplete: "new-password", placeholder: "再次输入密码", maxlength: 256 });
+    const seCap = capByKind.secure_enclave || { available: false, reason: "当前构建未报告 Secure Enclave 能力" };
+    const ykCap = capByKind.yubikey || { available: false, reason: "当前构建未报告 YubiKey 能力" };
+    const seCheck = h("input", { type: "checkbox", checked: !!seCap.available, disabled: !seCap.available });
+    const ykCheck = h("input", { type: "checkbox", disabled: !ykCap.available });
+    const hwOption = (kind, cap, check, title, availableText, unavailableText) => h("div", { class: "cap-item" },
+      h("span", { class: "cap-dot " + (cap.available ? "on" : "off") }),
+      h("div", { class: "grow" },
+        h("label", { class: "check" }, check, h("span", { class: "strong" }, title)),
+        h("div", { class: "cap-reason" }, cap.available ? availableText : (unavailableText + "：" + (cap.reason || "当前环境不可用")))));
+    const hwBox = h("div", { class: "stack-sm" },
+      h("div", { class: "strong small" }, "同时注册硬件解锁方式（推荐）"),
+      h("div", { class: "hint" }, "RelayCat 会先创建密码槽位作为应急后备，并在同一次初始化中把同一个 Master Key 用硬件密钥包装。之后可在「安全设置」中删除密码槽位，只保留硬件解锁。"),
+      hwOption("secure_enclave", seCap, seCheck, "Secure Enclave（本机 Mac 硬件密钥）", "使用 Secure Enclave 内不可导出的 P-256 密钥；无需触摸，仅绑定本机。", "不可用"),
+      hwOption("yubikey", ykCap, ykCheck, "YubiKey（OTP 槽位 2 的 HMAC-SHA1 challenge-response）", "提交后请在提示时触摸 YubiKey。RelayCat 不会写入或修改 YubiKey 配置。", "不可用"));
     const submitBtn = button("创建本地 Vault 并解锁", "primary btn-block", submit);
     async function submit(e) {
       if (e) e.preventDefault();
@@ -455,28 +476,35 @@
       const p = pw.value, c = confirm.value;
       if (Array.from(p).length < 12) { showError(errBox, "Vault 密码至少需要 12 个字符。建议使用较长的口令短语。"); return; }
       if (p !== c) { showError(errBox, "两次输入的密码不一致。"); return; }
-      setBusy(submitBtn, true, "正在标定 Argon2id 并创建 Vault…");
+      const wantSE = seCheck.checked && seCap.available;
+      const wantYK = ykCheck.checked && ykCap.available;
+      const busyText = wantYK ? "正在创建 Vault 并注册硬件解锁（请在提示时触摸 YubiKey）…" : "正在标定 Argon2id 并创建 Vault…";
+      setBusy(submitBtn, true, busyText);
       try {
-        const data = await rawApi("POST", "/api/vault/setup", { password: p, confirm: c });
+        const data = await rawApi("POST", "/api/vault/setup", { password: p, confirm: c, register_secure_enclave: wantSE, register_yubikey: wantYK });
         state.csrf = data.csrf_token; state.autoLockSeconds = data.auto_lock_seconds || 900; state.appVersion = data.app_version || "dev";
         pw.value = ""; confirm.value = "";
         await enterShell();
+        const added = (data.hardware_slots || []).map((x) => x.name || slotKindLabel(x.kind));
+        if (added.length) toast("已同时注册硬件解锁方式：" + added.join("、") + "。下次锁定后可直接用硬件解锁。", "info", 7000);
+        for (const w of (data.hardware_warnings || [])) toast(w, "warn", 9000);
       } catch (err) {
         setBusy(submitBtn, false);
         showError(errBox, err.message || "初始化失败");
       }
     }
     const form = h("form", { class: "stack", onsubmit: submit },
-      h("div", { class: "field" }, h("label", null, "Vault 解锁密码"), pw,
-        h("div", { class: "hint" }, "密码只用于派生 KEK 以包装随机 Master Key；不会离开本机，也不会上传或写入日志。")),
+      h("div", { class: "field" }, h("label", null, "Vault 应急密码（至少 12 个字符）"), pw,
+        h("div", { class: "hint" }, "密码只用于派生 KEK 以包装随机 Master Key；不会离开本机，也不会上传或写入日志。即使主要使用硬件解锁，也建议先设置密码，成功注册硬件后再在安全设置中决定是否移除密码槽位。")),
       h("div", { class: "field" }, h("label", null, "确认密码"), confirm),
+      hwBox,
       errBox,
       submitBtn,
-      h("div", { class: "hint" }, "请妥善保存密码。之后可在安全设置中添加 YubiKey、Secure Enclave 或一次性恢复码作为额外解锁方式；遗失所有解锁方式将无法恢复 Vault。"));
+      h("div", { class: "hint" }, "遗失所有解锁方式将无法恢复 Vault。硬件注册失败不会影响密码解锁，可稍后在「安全设置」中重试。"));
     const side = [
       h("div", null, h("div", { class: "brand lock-brand-mobile" }, h("div", { class: "brand-mark" }), h("div", null, h("div", { class: "brand-name" }, "RelayCat")))),
       h("h2", null, "初始化本地 Vault"),
-      h("p", { class: "lead" }, "这是首次启动。RelayCat 会在本机 SQLite 中创建一个使用 Envelope Encryption 的加密 Vault；应用每次启动时默认处于锁定状态。"),
+      h("p", { class: "lead" }, "这是首次启动。RelayCat 会在本机 SQLite 中创建一个使用 Envelope Encryption 的加密 Vault；可同时注册 Secure Enclave / YubiKey 硬件解锁。"),
       form,
       h("div", { class: "lock-foot" }, "所有数据保存在本机。没有云端账户、没有遥测。"),
     ];
@@ -493,7 +521,7 @@
         button("重试", "primary", () => enterLockedScreen())));
       return;
     }
-    if (!methods.initialized) { renderSetup(); return; }
+    if (!methods.initialized) { renderSetup(methods); return; }
     state.pinnedVersion = (state.status && state.status.singbox_pinned_version) || state.pinnedVersion;
     const slots = (methods.slots || []).filter((s) => s.kind !== "password");
     const caps = methods.capabilities || [];
