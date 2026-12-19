@@ -667,6 +667,7 @@
     { group: "管理" },
     { id: "overview", label: "概览", icon: "overview", title: "概览", sub: "本地 Vault、服务器与最近活动" },
     { id: "servers", label: "服务器", icon: "servers", title: "服务器", sub: "通过现有 SSH 服务管理远程 sing-box 节点" },
+    { id: "existing", label: "已有节点", icon: "link", title: "已有节点", sub: "手动添加的外部节点；可写入导出配置，但无法远程管理" },
     { id: "devices", label: "设备", icon: "devices", title: "设备", sub: "为每台设备分配独立 SIP023 身份与密钥" },
     { id: "credentials", label: "代理凭据", icon: "key", title: "代理凭据", sub: "查看和管理每设备 × 每服务器的独立用户密钥" },
     { id: "export", label: "配置导出", icon: "export", title: "配置导出", sub: "按设备生成 Mihomo / Surge / SIP002 / Shadowrocket 配置" },
@@ -728,7 +729,7 @@
     const parts = raw.split("/").filter(Boolean);
     const name = parts[0] || "overview";
     if (name === "servers" && parts[1]) return { name: "server-detail", id: decodeURIComponent(parts[1]), nav: "servers" };
-    const valid = ["overview", "servers", "devices", "credentials", "export", "tasks", "audit", "security"];
+    const valid = ["overview", "servers", "existing", "devices", "credentials", "export", "tasks", "audit", "security"];
     return { name: valid.includes(name) ? name : "overview", id: null, nav: valid.includes(name) ? name : "overview" };
   }
   function contentEl() { return document.getElementById("content"); }
@@ -762,6 +763,7 @@
         case "overview": await loadOverview(seq); break;
         case "servers": await loadServers(seq); break;
         case "server-detail": await loadServerDetail(seq, route.id); break;
+        case "existing": await loadExistingNodes(seq); break;
         case "devices": await loadDevices(seq); break;
         case "credentials": await loadCredentials(seq); break;
         case "export": await loadExport(seq); break;
@@ -998,18 +1000,6 @@
   }
   function downloadText(filename, content, mime) {
     downloadBlob(filename, new Blob([content], { type: mime || "text/plain;charset=utf-8" }));
-  }
-  function base64ToBytes(b64) {
-    const bin = atob(b64 || "");
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-  function formatBytes(n) {
-    const v = Number(n) || 0;
-    if (v < 1024) return v + " B";
-    if (v < 1024 * 1024) return (v / 1024).toFixed(1) + " KiB";
-    return (v / 1024 / 1024).toFixed(2) + " MiB";
   }
   async function copyText(text) {
     try {
@@ -1309,6 +1299,93 @@
   function dcredCount(d, creds) { return creds.filter((c) => c.device_id === d.id && c.state !== "revoked").length; }
 
   // ---------------------------------------------------------------------------
+  // Existing / unmanaged nodes
+  // ---------------------------------------------------------------------------
+  async function loadExistingNodes(seq) {
+    let data;
+    try { data = await api("GET", "/api/existing-nodes"); }
+    catch (e) { if (isSessionError(e)) return; if (seq === state.routeSeq) errorPage(e.message); return; }
+    if (seq !== state.routeSeq || !state.shellActive) return;
+    const nodes = data.nodes || [];
+    const content = contentEl();
+    const head = h("div", { class: "row between wrap" },
+      h("div", null, h("div", { class: "card-title" }, "已有节点（无法管理）"), h("div", { class: "card-sub" }, "手动添加的外部 Shadowsocks 节点；RelayCat 仅加密保管凭据并纳入导出，无法部署、轮换或撤销其服务端配置")),
+      button("添加已有节点", "primary", () => openExistingNodeDialog(), { icon: "plus" }));
+    const note = banner("info", "这些节点不受 RelayCat 管理", "它们不出现在服务器、凭据或任务列表中，也不能执行安装、轮换、撤销等远程操作。导出 Mihomo YAML / Surge / SIP002 / Shadowrocket 时可与其他节点一样选中并写入；密码保存后不再显示。");
+    if (!nodes.length) {
+      content.replaceChildren(note, h("div", { class: "card" }, h("div", { class: "card-head no-border" }, head),
+        h("div", { class: "empty" }, h("div", { class: "empty-icon" }, icon("link", 20)), h("div", { class: "empty-title" }, "还没有已有节点"),
+          h("div", { class: "empty-sub" }, "如果你已经有其他服务商或个人搭建的节点，可手动填写名称、地址、端口、加密方式与密码，随后在「配置导出」中与 RelayCat 托管节点一起输出。"),
+          button("添加第一个已有节点", "primary", () => openExistingNodeDialog(), { icon: "plus" }))));
+      return;
+    }
+    const rows = nodes.map((n) => {
+      const deleteBtn = button("删除", "sm danger", () => confirmDialog({
+        title: "删除已有节点：" + n.name,
+        body: [banner("warn", "仅删除本地保存的节点凭据", "将从此 Vault 删除该外部节点的地址与密码，之后不能再被导出；不会也无法影响该节点在外部服务上的实际运行。"),
+          h("div", { class: "kv-table" }, kv("节点", n.name), kv("地址", n.host + ":" + n.port), kv("方法", n.method))],
+        confirmLabel: "删除已有节点", danger: true, requireText: "DELETE", requireHint: "输入 DELETE 以删除此已有节点凭据",
+        onConfirm: async () => { await api("DELETE", "/api/existing-nodes/" + encodeURIComponent(n.id)); },
+        onSuccess: () => { toast("已有节点已删除"); loadRouteFromHash(true); },
+      }));
+      return h("tr", null,
+        h("td", null, h("div", { class: "cell-title" }, n.name), h("div", { class: "row wrap" }, badge("无法管理", "warn", true), h("span", { class: "small muted" }, "外部节点"))),
+        h("td", { class: "mono small" }, n.host + ":" + n.port),
+        h("td", { class: "mono small" }, n.method),
+        h("td", { class: "small" }, fmtTime(n.created_at)),
+        h("td", null, h("div", { class: "table-actions" }, deleteBtn)));
+    });
+    content.replaceChildren(note, h("div", { class: "card" }, h("div", { class: "card-head" }, head),
+      h("div", { class: "table-wrap" }, h("table", { class: "data" },
+        h("thead", null, h("tr", null, ["节点", "地址", "加密方式", "添加时间", "操作"].map((x) => h("th", null, x)))),
+        h("tbody", null, rows)))));
+  }
+
+  function openExistingNodeDialog(onDone) {
+    const errBox = errorBox();
+    const name = h("input", { class: "input", type: "text", maxlength: 48, placeholder: "例如 公司旧节点", autocomplete: "off" });
+    const host = h("input", { class: "input mono", type: "text", placeholder: "域名 / IPv4 / IPv6", autocomplete: "off", spellcheck: false });
+    const port = h("input", { class: "input", type: "number", min: "1", max: "65535", value: "8388" });
+    const methods = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "aes-256-gcm", "aes-128-gcm", "chacha20-ietf-poly1305"];
+    const methodList = h("datalist", { id: "existing-node-methods" }, methods.map((m) => h("option", { value: m })));
+    const method = h("input", { class: "input mono", type: "text", list: "existing-node-methods", value: "2022-blake3-aes-128-gcm", placeholder: "加密方式", autocomplete: "off", spellcheck: false });
+    const password = h("input", { class: "input mono", type: "password", placeholder: "SS2022 为 serverPSK:userPSK 或单个 Base64 密钥", autocomplete: "new-password", spellcheck: false });
+    const submitBtn = button("保存已有节点", "primary", async () => {
+      hideError(errBox);
+      const p = parseInt(port.value, 10);
+      if (!name.value.trim()) { showError(errBox, "请输入节点名称。"); return; }
+      if (!host.value.trim()) { showError(errBox, "请输入节点地址。"); return; }
+      if (!Number.isInteger(p) || p < 1 || p > 65535) { showError(errBox, "端口必须在 1..65535 之间。"); return; }
+      if (!method.value.trim()) { showError(errBox, "请输入加密方式。"); return; }
+      if (!password.value) { showError(errBox, "请输入节点密码。"); return; }
+      setBusy(submitBtn, true, "正在加密保存…");
+      try {
+        await api("POST", "/api/existing-nodes", { name: name.value.trim(), host: host.value.trim(), port: p, method: method.value.trim(), password: password.value });
+        password.value = "";
+        modal.close();
+        toast("已有节点已加密保存");
+        if (onDone) onDone();
+        if (state.currentRoute.name === "existing") loadRouteFromHash(true);
+      } catch (e) { setBusy(submitBtn, false); handleActionError(e, errBox); }
+    });
+    const modal = openModal({
+      title: "添加已有节点", subtitle: "手动录入外部节点；保存后标记为无法管理，仅参与配置导出",
+      body: [h("div", { class: "stack" },
+        banner("info", "密码将加密保存在本地 Vault", "保存后界面与 API 不再返回明文密码；请确认你拥有该节点的使用权限。"),
+        h("div", { class: "form-grid" },
+          h("div", { class: "field" }, h("label", null, "节点名称"), name),
+          h("div", { class: "field" }, h("label", null, "加密方式"), method, methodList),
+          h("div", { class: "field" }, h("label", null, "节点地址"), host),
+          h("div", { class: "field" }, h("label", null, "端口"), port)),
+        h("div", { class: "field" }, h("label", null, "节点密码（SS2022 常为 serverPSK:userPSK）"), password),
+        h("div", { class: "hint" }, "名称最多 48 个字符，不能包含逗号、等号、引号、#、; 或换行。密码不能包含双引号、反斜杠或逗号。SS2022 密码必须是合法 Base64 密钥或 serverPSK:userPSK 组合。"),
+        errBox)],
+      footer: [button("取消", "", () => modal.close()), submitBtn],
+    });
+    setTimeout(() => name.focus(), 30);
+  }
+
+  // ---------------------------------------------------------------------------
   // Credentials
   // ---------------------------------------------------------------------------
   async function loadCredentials(seq) {
@@ -1366,7 +1443,7 @@
   // Configuration Export
   // ---------------------------------------------------------------------------
   const EXPORT_FORMATS = [
-    { id: "mihomo", name: "Mihomo YAML", desc: "Clash.Meta / Mihomo 配置，含 fake-ip-filter 与 dialer-proxy 入口策略组" },
+    { id: "mihomo", name: "Mihomo YAML", desc: "完整 Mihomo 配置：fake-ip-filter、自动 ip-version、入口策略或 [YAML] 覆写补丁" },
     { id: "surge", name: "Surge Profile", desc: "Surge iOS / macOS 配置，支持 underlying-proxy 入口策略组" },
     { id: "sip002", name: "SIP002 URI", desc: "标准 SIP022 分享链接，每节点一行，不含链式代理" },
     { id: "shadowrocket", name: "Shadowrocket", desc: "URL-safe Base64 userinfo 兼容链接，适配部分 Shadowrocket 版本" },
@@ -1378,38 +1455,44 @@
     return f ? f.name : id;
   }
   async function loadExport(seq) {
-    let devRes, srvRes, credRes;
-    try { [devRes, srvRes, credRes] = await Promise.all([api("GET", "/api/devices"), api("GET", "/api/servers"), api("GET", "/api/credentials")]); }
-    catch (e) { if (isSessionError(e)) return; if (seq === state.routeSeq) errorPage(e.message); return; }
+    let devRes, srvRes, credRes, existingRes;
+    try {
+      [devRes, srvRes, credRes, existingRes] = await Promise.all([
+        api("GET", "/api/devices"), api("GET", "/api/servers"), api("GET", "/api/credentials"), api("GET", "/api/existing-nodes"),
+      ]);
+    } catch (e) { if (isSessionError(e)) return; if (seq === state.routeSeq) errorPage(e.message); return; }
     if (seq !== state.routeSeq || !state.shellActive) return;
     const devices = (devRes.devices || []).filter((d) => d.status === "active");
     const servers = srvRes.servers || [];
     const creds = credRes.credentials || [];
+    const existingNodes = existingRes.nodes || [];
     const serverMap = Object.fromEntries(servers.map((s) => [s.id, s]));
     const activeCreds = creds.filter((c) => c.state === "active" && c.effective === "active" && serverMap[c.server_id] && serverMap[c.server_id].status === "ready");
     const content = contentEl();
-    if (!devices.length) {
+    if (!devices.length && !existingNodes.length) {
       content.replaceChildren(h("div", { class: "card" }, h("div", { class: "empty" },
-        h("div", { class: "empty-icon" }, icon("export", 20)), h("div", { class: "empty-title" }, "没有可导出的设备"),
-        h("div", { class: "empty-sub" }, "配置导出按设备生成，只包含该设备已获授权的服务器节点。请先添加并启用设备。"),
-        linkButton("前往设备页", "#/devices", "primary"))));
+        h("div", { class: "empty-icon" }, icon("export", 20)), h("div", { class: "empty-title" }, "没有可导出的节点"),
+        h("div", { class: "empty-sub" }, "配置导出按设备或已有节点生成。请先添加并启用设备、授权服务器，或在「已有节点」页手动添加外部节点。"),
+        h("div", { class: "row wrap" }, linkButton("前往设备页", "#/devices", "primary"), linkButton("前往已有节点", "#/existing", "")))));
       return;
     }
     function authorizedFor(deviceId) {
       const ids = new Set(activeCreds.filter((c) => c.device_id === deviceId).map((c) => c.server_id));
       return servers.filter((s) => ids.has(s.id) && s.status === "ready");
     }
-    const firstWithGrants = devices.find((d) => authorizedFor(d.id).length > 0) || devices[0];
-    const firstAuth = authorizedFor(firstWithGrants.id);
+    const firstWithGrants = devices.find((d) => authorizedFor(d.id).length > 0) || devices[0] || null;
+    const firstAuth = firstWithGrants ? authorizedFor(firstWithGrants.id) : [];
     const firstAuthIds = firstAuth.map((s) => s.id);
     const sel = {
-      mode: "single",
-      deviceId: firstWithGrants.id,
+      mode: devices.length ? "single" : "batch",
+      deviceId: firstWithGrants ? firstWithGrants.id : null,
       format: "mihomo",
       selected: new Set(firstAuthIds),
-      batchDevices: new Set([firstWithGrants.id]),
-      batchFormats: new Set(["mihomo"]),
-      batchServers: { [firstWithGrants.id]: new Set(firstAuthIds) },
+      batchDevices: new Set(firstWithGrants ? [firstWithGrants.id] : []),
+      batchServers: firstWithGrants ? { [firstWithGrants.id]: new Set(firstAuthIds) } : {},
+      existing: new Set(existingNodes.map((n) => n.id)),
+      override: false,
+      overrideGroup: "Proxies",
       policy: { enabled: false, name: EXPORT_DEFAULT_TRANSIT, mode: "include_all", landing: new Set(), entry: new Set() },
     };
     const host = h("div", { id: "export-form" });
@@ -1429,10 +1512,11 @@
         return { device, servers: auth.filter((s) => set.has(s.id)) };
       });
     }
-    function selectedFormats() {
-      return sel.mode === "single" ? [sel.format] : EXPORT_FORMATS.filter((f) => sel.batchFormats.has(f.id)).map((f) => f.id);
+    function selectedExistingNodes() {
+      return existingNodes.filter((n) => sel.existing.has(n.id));
     }
     function policySummaryText(snap) {
+      if (snap.overrideActive) return "由输出覆写模式自动生成逐节点 Transit 组";
       if (!sel.policy.enabled) return "未启用";
       if (!snap.anyChainFormat) return "已勾选，但当前格式不支持入口策略（不会写入）";
       if (sel.policy.mode === "include_all") return "include_all（全部非落地节点 + DIRECT）· 落地 " + sel.policy.landing.size + " 个";
@@ -1440,55 +1524,66 @@
     }
     function makeSnapshot() {
       const entries = scopeEntries();
-      const formats = selectedFormats();
-      const anyChainFormat = formats.some((f) => EXPORT_CHAIN_FORMATS.has(f));
+      const anyChainFormat = EXPORT_CHAIN_FORMATS.has(sel.format);
+      const overrideActive = sel.override && sel.format === "mihomo";
+      const existingSelected = selectedExistingNodes();
+      const existingIds = existingSelected.map((n) => n.id);
       const items = [];
-      for (const entry of entries) for (const format of formats) items.push({ device: entry.device, format, server_ids: entry.servers.map((s) => s.id), servers: entry.servers });
+      if (sel.mode === "single") {
+        if (entries.length) items.push({ device: entries[0].device, format: sel.format, server_ids: entries[0].servers.map((s) => s.id), servers: entries[0].servers });
+      } else {
+        for (const entry of entries) {
+          if (entry.servers.length) items.push({ device: entry.device, format: sel.format, server_ids: entry.servers.map((s) => s.id), servers: entry.servers });
+        }
+      }
+      const managedCount = entries.reduce((n, e) => n + e.servers.length, 0);
+      const nodeCount = managedCount + existingSelected.length;
       const problems = [];
       const warnings = [];
       const addProblem = (msg) => { if (!problems.includes(msg)) problems.push(msg); };
-      if (!entries.length) addProblem("请至少选择一台设备");
       if (sel.mode === "single") {
-        const selected = entries.length ? entries[0].servers : [];
-        if (!selected.length) addProblem("请至少勾选一个节点");
+        if (!devices.length) addProblem("没有启用中的设备；请切换为批量导出或使用已有节点");
+        else if (!entries.length) addProblem("请选择设备");
+        else if (nodeCount === 0) addProblem("请至少勾选一个节点");
       } else {
-        if (!sel.batchDevices.size) addProblem("请至少选择一台设备");
+        if (!sel.batchDevices.size && !existingSelected.length) addProblem("请至少选择一台设备或一个已有节点");
         for (const entry of entries) if (!entry.servers.length) addProblem("设备「" + entry.device.name + "」尚未勾选任何节点");
+        if (!entries.length && !existingSelected.length) addProblem("请至少勾选一个节点");
       }
-      if (!formats.length) addProblem("请至少选择一种导出格式");
-      if (items.length > 32) addProblem("批量导出最多 32 个文件，当前将生成 " + items.length + " 个，请减少设备或格式");
-      if (formats.includes("sip002")) warnings.push("SIP002 / SIP022 分享链接不包含入口策略信息；SS2022 客户端必须支持 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm，且本机时间与服务器相差不超过约 30 秒。");
-      if (formats.includes("shadowrocket")) warnings.push("Shadowrocket 兼容格式使用 URL-safe Base64 userinfo（绕过部分版本对百分号编码 SS2022 链接的解析问题），不包含入口策略；请在目标客户端导入后实际验证连通性。");
-      if (formats.includes("surge")) warnings.push("Surge 需要支持 Shadowsocks 2022 的版本；确保 udp-relay=true 已启用 UDP 中继。");
-      if (sel.policy.enabled && !anyChainFormat) warnings.push("已勾选入口策略，但当前所选格式（" + formats.map(exportFormatName).join("、") + "）不支持 dialer-proxy / underlying-proxy，入口策略不会写入导出文件。");
-      const policyActive = sel.policy.enabled && anyChainFormat;
-      if (policyActive) {
-        warnings.push("入口策略组「" + (sel.policy.name.trim() || EXPORT_DEFAULT_TRANSIT) + "」（" + (sel.policy.mode === "include_all" ? "include_all" : "selected") + "）仅写入 Mihomo YAML / Surge 文件；非链式格式会自动忽略。");
-        if (sel.policy.landing.size === 0) addProblem("已启用入口策略，请至少选择一个落地节点");
-        if (sel.policy.mode === "selected") {
-          if (sel.policy.entry.size === 0) addProblem("selected 入口策略至少需要选择一个入口候选节点");
-          for (const id of sel.policy.entry) if (sel.policy.landing.has(id)) addProblem("落地节点不能同时作为入口候选节点（会形成代理环）");
-        }
-        for (const entry of entries) {
-          if (!entry.servers.length) continue;
-          const ids = new Set(entry.servers.map((s) => s.id));
-          const landings = Array.from(sel.policy.landing).filter((id) => ids.has(id));
-          if (!landings.length) {
-            warnings.push("设备「" + entry.device.name + "」已选节点不包含入口策略的落地节点，该设备的链式格式文件不会应用入口策略。");
-            continue;
-          }
+      const overrideGroupClean = sel.overrideGroup.trim() || "Proxies";
+      if (sel.override && sel.format !== "mihomo") addProblem("输出覆写配置仅支持 Mihomo YAML");
+      if (sel.override && overrideGroupClean.length > 128) addProblem("覆写目标主策略组名称不能超过 128 个字符");
+      if (sel.format === "mihomo" && !overrideActive) warnings.push("Mihomo YAML 会为每个节点自动输出 ip-version（双栈/单栈判断），并包含 dns.fake-ip-filter。");
+      if (sel.format === "sip002") warnings.push("SIP002 / SIP022 分享链接不包含入口策略信息；SS2022 客户端必须支持 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm，且本机时间与服务器相差不超过约 30 秒。");
+      if (sel.format === "shadowrocket") warnings.push("Shadowrocket 兼容格式使用 URL-safe Base64 userinfo（绕过部分版本对百分号编码 SS2022 链接的解析问题），不包含入口策略；请在目标客户端导入后实际验证连通性。");
+      if (sel.format === "surge") warnings.push("Surge 需要支持 Shadowsocks 2022 的版本；确保 udp-relay=true 已启用 UDP 中继。");
+      if (overrideActive) {
+        warnings.push("输出覆写配置：生成 [YAML] 增量补丁，为每个节点创建独立 Transit 组（include-all + 排除自身 + DIRECT），并将节点追加到主策略组「" + overrideGroupClean + "」的 +proxies。");
+        if (sel.policy.enabled) warnings.push("已勾选入口策略，但输出覆写配置模式会自动生成逐节点 Transit 组，手动入口策略不会写入。");
+      } else {
+        if (sel.policy.enabled && !anyChainFormat) warnings.push("已勾选入口策略，但当前所选格式（" + exportFormatName(sel.format) + "）不支持 dialer-proxy / underlying-proxy，入口策略不会写入导出文件。");
+        const policyActive = sel.policy.enabled && anyChainFormat;
+        if (policyActive) {
+          warnings.push("入口策略组「" + (sel.policy.name.trim() || EXPORT_DEFAULT_TRANSIT) + "」（" + (sel.policy.mode === "include_all" ? "include_all" : "selected") + "）仅写入 Mihomo YAML / Surge 文件；非链式格式会自动忽略。");
+          if (sel.policy.landing.size === 0) addProblem("已启用入口策略，请至少选择一个落地节点");
           if (sel.policy.mode === "selected") {
-            const candidates = Array.from(sel.policy.entry).filter((id) => ids.has(id));
-            if (!candidates.length) addProblem("设备「" + entry.device.name + "」的落地节点缺少可用入口候选节点（需同时在已选节点中）");
-          } else if (landings.length >= entry.servers.length) {
-            addProblem("设备「" + entry.device.name + "」的全部已选节点都是落地节点，include_all 至少需要一个非落地入口候选节点");
+            if (sel.policy.entry.size === 0) addProblem("selected 入口策略至少需要选择一个入口候选节点");
+            for (const id of sel.policy.entry) if (sel.policy.landing.has(id)) addProblem("落地节点不能同时作为入口候选节点（会形成代理环）");
           }
+          const targetIds = [];
+          for (const entry of entries) for (const s of entry.servers) targetIds.push(s.id);
+          for (const n of existingSelected) targetIds.push(n.id);
+          const landingNodes = targetIds.filter((id) => sel.policy.landing.has(id)).length;
+          const entryNodes = targetIds.filter((id) => sel.policy.entry.has(id)).length;
+          if (sel.policy.mode === "selected" && landingNodes > 0 && entryNodes === 0) addProblem("落地节点缺少可用的入口候选节点（需同时在已选节点中）");
+          if (sel.policy.mode === "include_all" && nodeCount > 0 && landingNodes >= nodeCount) addProblem("全部已选节点都是落地节点，include_all 至少需要一个非落地入口候选节点");
         }
       }
+      const policyActive = sel.policy.enabled && anyChainFormat && !overrideActive;
       const policyBody = policyActive
         ? { enabled: true, name: sel.policy.name.trim(), mode: sel.policy.mode, landing_server_ids: Array.from(sel.policy.landing), entry_server_ids: sel.policy.mode === "selected" ? Array.from(sel.policy.entry) : [] }
         : { enabled: false };
-      return { entries, formats, anyChainFormat, items, problems, warnings, policyBody, policyActive };
+      return { entries, anyChainFormat, overrideActive, existingSelected, existingIds, items, managedCount, nodeCount, problems, warnings, policyActive, policyBody, overrideGroupClean };
     }
 
     function paint() {
@@ -1505,82 +1600,97 @@
       for (const did of sel.batchDevices) {
         if (!sel.batchServers[did]) sel.batchServers[did] = new Set(authorizedFor(did).map((s) => s.id));
       }
+      const existingIdSet = new Set(existingNodes.map((n) => n.id));
+      for (const id of Array.from(sel.existing)) if (!existingIdSet.has(id)) sel.existing.delete(id);
       const entriesNow = scopeEntries();
       const universe = new Set();
       for (const entry of entriesNow) for (const s of entry.servers) universe.add(s.id);
+      for (const id of sel.existing) universe.add(id);
       for (const id of Array.from(sel.policy.landing)) if (!universe.has(id)) sel.policy.landing.delete(id);
       for (const id of Array.from(sel.policy.entry)) if (!universe.has(id)) sel.policy.entry.delete(id);
       for (const id of sel.policy.landing) sel.policy.entry.delete(id);
       const snap = makeSnapshot();
 
-      function formatGrid(multi) {
+      function formatGrid() {
         return h("div", { class: "export-format-grid" }, EXPORT_FORMATS.map((f) => {
-          const active = multi ? sel.batchFormats.has(f.id) : sel.format === f.id;
+          const active = sel.format === f.id;
           return h("button", {
             type: "button", class: "format-card" + (active ? " active" : ""), "aria-pressed": active ? "true" : "false",
             onclick: () => {
-              if (multi) {
-                if (sel.batchFormats.has(f.id)) sel.batchFormats.delete(f.id); else sel.batchFormats.add(f.id);
-              } else {
-                sel.format = f.id;
-              }
+              sel.format = f.id;
+              if (f.id !== "mihomo") sel.override = false;
               paint();
             },
-          }, h("span", { class: "fmt-name" }, (multi && active ? "✓ " : "") + f.name), h("span", { class: "fmt-desc" }, f.desc));
+          }, h("span", { class: "fmt-name" }, f.name), h("span", { class: "fmt-desc" }, f.desc));
         }));
       }
 
-      const modeTabs = h("div", { class: "tabs" }, [["single", "单设备导出"], ["batch", "批量导出（ZIP）"]].map(([key, label]) =>
-        h("button", { type: "button", class: "tab" + (sel.mode === key ? " active" : ""), "aria-pressed": sel.mode === key ? "true" : "false", onclick: () => { if (sel.mode !== key) { sel.mode = key; paint(); } } }, label)));
+      const modeTabs = h("div", { class: "tabs" },
+        h("button", { type: "button", class: "tab" + (sel.mode === "single" ? " active" : ""), "aria-pressed": sel.mode === "single" ? "true" : "false", disabled: !devices.length, onclick: () => { if (!devices.length) { toast("没有启用中的设备，请使用批量导出或前往已有节点页", "warn"); return; } if (sel.mode !== "single") { sel.mode = "single"; paint(); } } }, "单设备导出"),
+        h("button", { type: "button", class: "tab" + (sel.mode === "batch" ? " active" : ""), "aria-pressed": sel.mode === "batch" ? "true" : "false", onclick: () => { if (sel.mode !== "batch") { sel.mode = "batch"; paint(); } } }, "批量导出（单文件）"));
 
       const card1Children = [];
       if (sel.mode === "single") {
-        const deviceSelect = h("select", { class: "select", onchange: (e) => {
-          sel.deviceId = e.target.value;
-          sel.selected.clear();
-          authorizedFor(sel.deviceId).forEach((s) => sel.selected.add(s.id));
-          paint();
-        } }, devices.map((d) => h("option", { value: d.id, selected: d.id === sel.deviceId }, d.name + "（" + (DEVICE_TYPES[d.type] || d.type) + "）")));
-        card1Children.push(h("div", { class: "field" }, h("label", null, "设备"), deviceSelect));
-        card1Children.push(h("div", { class: "field" }, h("label", null, "配置格式（单选）"), formatGrid(false)));
-      } else {
-        const deviceCards = devices.map((d) => {
-          const authD = authorizedFor(d.id);
-          const checked = sel.batchDevices.has(d.id);
-          const set = sel.batchServers[d.id] || new Set();
-          const cb = h("input", { type: "checkbox", checked, onchange: (e) => {
-            if (e.target.checked) {
-              sel.batchDevices.add(d.id);
-              if (!sel.batchServers[d.id]) sel.batchServers[d.id] = new Set(authorizedFor(d.id).map((s) => s.id));
-            } else {
-              sel.batchDevices.delete(d.id);
-            }
+        if (devices.length) {
+          const deviceSelect = h("select", { class: "select", onchange: (e) => {
+            sel.deviceId = e.target.value;
+            sel.selected.clear();
+            authorizedFor(sel.deviceId).forEach((s) => sel.selected.add(s.id));
             paint();
-          } });
-          return h("div", { class: "card" }, h("div", { class: "card-body row between wrap" },
-            h("label", { class: "check grow" }, cb, h("span", null,
-              h("span", { class: "strong" }, d.name),
-              h("span", { class: "small muted" }, "  " + (DEVICE_TYPES[d.type] || d.type) + " · " + authD.length + " 个已授权节点"))),
-            h("span", { class: "small muted" }, checked ? "已选 " + set.size + " 个节点" : "未选中")));
-        });
-        card1Children.push(h("div", { class: "field" }, h("label", null, "设备（可多选）"), h("div", { class: "stack-sm" }, deviceCards)));
-        card1Children.push(h("div", { class: "field" }, h("label", null, "配置格式（可多选）"), formatGrid(true)));
-        card1Children.push(h("div", { class: "hint" }, "批量导出按「每台设备的已选节点 × 每种已选格式」生成独立文件并打包为一个 ZIP（最多 32 个文件）；不会合并不同设备的授权。"));
+          } }, devices.map((d) => h("option", { value: d.id, selected: d.id === sel.deviceId }, d.name + "（" + (DEVICE_TYPES[d.type] || d.type) + "）")));
+          card1Children.push(h("div", { class: "field" }, h("label", null, "设备"), deviceSelect));
+        } else {
+          card1Children.push(h("div", { class: "hint" }, "没有启用中的设备；请改用批量导出，或前往「已有节点」页管理外部节点。"));
+        }
+      } else {
+        if (!devices.length) {
+          card1Children.push(h("div", { class: "hint" }, "没有启用中的设备；可直接勾选下方已有节点并导出为一个配置文件。"));
+        } else {
+          const deviceCards = devices.map((d) => {
+            const authD = authorizedFor(d.id);
+            const checked = sel.batchDevices.has(d.id);
+            const set = sel.batchServers[d.id] || new Set();
+            const cb = h("input", { type: "checkbox", checked, onchange: (e) => {
+              if (e.target.checked) {
+                sel.batchDevices.add(d.id);
+                if (!sel.batchServers[d.id]) sel.batchServers[d.id] = new Set(authorizedFor(d.id).map((s) => s.id));
+              } else {
+                sel.batchDevices.delete(d.id);
+              }
+              paint();
+            } });
+            return h("div", { class: "card" }, h("div", { class: "card-body row between wrap" },
+              h("label", { class: "check grow" }, cb, h("span", null,
+                h("span", { class: "strong" }, d.name),
+                h("span", { class: "small muted" }, "  " + (DEVICE_TYPES[d.type] || d.type) + " · " + authD.length + " 个已授权节点"))),
+              h("span", { class: "small muted" }, checked ? "已选 " + set.size + " 个节点" : "未选中")));
+          });
+          card1Children.push(h("div", { class: "field" }, h("label", null, "设备（可多选，合并到同一配置文件）"), h("div", { class: "stack-sm" }, deviceCards)));
+        }
+        card1Children.push(h("div", { class: "hint" }, "批量导出会把所选设备的节点、下方勾选的已有节点以及入口策略写入同一个配置文件（默认单 YAML），不再拆分为多个文件或 ZIP。"));
       }
+      card1Children.push(h("div", { class: "field" }, h("label", null, "配置格式"), formatGrid()));
+      const overrideCb = h("input", { type: "checkbox", checked: sel.override, disabled: sel.format !== "mihomo", onchange: (e) => { sel.override = e.target.checked; paint(); } });
+      card1Children.push(h("div", { class: "export-policy-panel" },
+        h("label", { class: "check" }, overrideCb, h("span", null,
+          h("span", { class: "strong" }, "输出覆写配置"),
+          h("div", { class: "small muted" }, "生成 [YAML] 增量覆写补丁（proxies+、proxy-groups+、proxy-groups*、dns.fake-ip-filter+），用于合并进已有 Mihomo 配置"))),
+        sel.format !== "mihomo" ? h("div", { class: "hint" }, "仅 Mihomo YAML 支持输出覆写配置。") : null,
+        sel.override && sel.format === "mihomo" ? h("div", { class: "field" },
+          h("label", null, "覆写目标主策略组名称"),
+          h("input", { class: "input mono", type: "text", value: sel.overrideGroup, maxlength: 128, placeholder: "Proxies", autocomplete: "off", spellcheck: false, oninput: (e) => { sel.overrideGroup = e.target.value; } }),
+          h("div", { class: "hint" }, "所有导出节点会追加到该策略组的 +proxies；默认 Proxies，可填写你现有配置中的主策略组名称。")) : null));
       const card1 = h("div", { class: "card" },
         h("div", { class: "card-head export-card-head" },
           h("div", null, h("div", { class: "card-title" }, "1. 选择导出范围与格式"),
-            h("div", { class: "card-sub" }, sel.mode === "single" ? "只导出该设备实际获授权的节点，不默认包含其他设备或服务器" : "选择多台设备与多种格式，一次生成 ZIP 压缩包")),
+            h("div", { class: "card-sub" }, sel.mode === "single" ? "只导出该设备已授权节点 + 勾选的已有节点" : "多台设备与已有节点一起写入同一个配置文件")),
           modeTabs),
         h("div", { class: "card-body stack" }, card1Children));
 
       const nodeBody = [];
       if (sel.mode === "single") {
         if (!auth.length) {
-          nodeBody.push(h("div", { class: "empty" },
-            h("div", { class: "empty-title" }, "该设备尚无生效授权"),
-            h("div", { class: "empty-sub" }, "请先在设备页或代理凭据页为该设备授权至少一台已就绪的服务器。"),
-            h("div", { class: "row wrap" }, linkButton("前往设备页", "#/devices", "primary sm"), linkButton("前往代理凭据", "#/credentials", "sm"))));
+          nodeBody.push(h("div", { class: "empty small" }, h("div", { class: "empty-sub" }, "该设备尚无已授权且就绪的托管节点" + (existingNodes.length ? "；你仍可勾选下方已有节点进行导出。" : "。请先在设备或凭据页授权服务器，或在「已有节点」页添加外部节点。"))));
         } else {
           nodeBody.push(h("div", { class: "stack-sm" }, auth.map((s) => {
             const cb = h("input", { type: "checkbox", checked: sel.selected.has(s.id), onchange: (e) => { if (e.target.checked) sel.selected.add(s.id); else sel.selected.delete(s.id); paint(); } });
@@ -1594,7 +1704,7 @@
       } else {
         const selectedDevs = devices.filter((d) => sel.batchDevices.has(d.id));
         if (!selectedDevs.length) {
-          nodeBody.push(h("div", { class: "hint" }, "请先在上方选择至少一台设备。"));
+          nodeBody.push(h("div", { class: "hint" }, existingNodes.length ? "未选择 RelayCat 设备；将仅导出下方已选的已有节点。" : "请先选择至少一台设备或已有节点。"));
         } else {
           nodeBody.push(h("div", { class: "stack-sm" }, selectedDevs.map((d) => {
             const authD = authorizedFor(d.id);
@@ -1603,7 +1713,7 @@
             if (!authD.length) return h("div", { class: "card" }, h("div", { class: "card-body small muted" }, d.name + " 尚无已授权且就绪的节点，请先在设备或凭据页授权服务器。"));
             return h("div", { class: "card" },
               h("div", { class: "card-head" },
-                h("div", null, h("div", { class: "card-title" }, d.name), h("div", { class: "card-sub" }, "选择此设备要导出的节点")),
+                h("div", null, h("div", { class: "card-title" }, d.name), h("div", { class: "card-sub" }, "选择此设备要合并导出的节点")),
                 badge(set.size + " / " + authD.length, set.size ? "info" : "warn")),
               h("div", { class: "card-body stack-sm" }, authD.map((s) => {
                 const cb = h("input", { type: "checkbox", checked: set.has(s.id), onchange: (e) => { if (e.target.checked) set.add(s.id); else set.delete(s.id); paint(); } });
@@ -1615,97 +1725,129 @@
         }
       }
 
-      const policyPanel = (() => {
-        const toggle = h("input", { type: "checkbox", checked: sel.policy.enabled, disabled: !snap.anyChainFormat, onchange: (e) => { sel.policy.enabled = e.target.checked; paint(); } });
-        const children = [
-          h("label", { class: "check" }, toggle, h("span", null,
-            h("span", { class: "strong" }, "启用入口策略组（dialer-proxy / underlying-proxy）"),
-            h("div", { class: "small muted" }, "Cathrix 风格：生成独立 Transit select 组（含 DIRECT），落地节点经由该组选择入口；Mihomo 生成 dialer-proxy，Surge 生成 underlying-proxy。"))),
-        ];
-        if (!snap.anyChainFormat) {
-          children.push(h("div", { class: "hint" }, "当前所选格式不支持入口策略，仅 Mihomo YAML / Surge 可使用。"));
-          if (sel.policy.enabled) children.push(banner("warn", null, "入口策略保持勾选，但不会被写入当前格式文件；切换为 Mihomo / Surge 后将生效。"));
-          return h("div", { class: "export-policy-panel" }, children);
-        }
-        if (!sel.policy.enabled) {
-          children.push(h("div", { class: "hint" }, "未启用时直接导出节点本身，不生成入口策略组，也不写入 dialer-proxy / underlying-proxy。"));
-          return h("div", { class: "export-policy-panel" }, children);
-        }
-        children.push(h("div", { class: "form-grid" },
-          h("div", { class: "field" },
-            h("label", null, "策略组名称"),
-            h("input", { class: "input mono", type: "text", value: sel.policy.name, maxlength: "48", placeholder: EXPORT_DEFAULT_TRANSIT, autocomplete: "off", oninput: (e) => { sel.policy.name = e.target.value; } }),
-            h("div", { class: "hint" }, "留空使用 " + EXPORT_DEFAULT_TRANSIT + "；不能包含逗号、等号、引号、#、; 或换行，且不能与节点同名。")),
-          h("div", { class: "field" },
-            h("label", null, "入口策略模式"),
-            h("select", { class: "select", onchange: (e) => {
-              sel.policy.mode = e.target.value;
-              if (sel.policy.mode !== "selected") sel.policy.entry.clear();
-              paint();
-            } },
-              h("option", { value: "include_all", selected: sel.policy.mode === "include_all" }, "include_all（Cathrix 风格：全部非落地节点 + DIRECT）"),
-              h("option", { value: "selected", selected: sel.policy.mode === "selected" }, "selected（仅指定入口候选节点 + DIRECT）")))));
-        const policyServers = servers.filter((s) => universe.has(s.id));
-        children.push(h("div", { class: "field" },
-          h("label", null, "落地节点（" + sel.policy.landing.size + "）"),
-          !policyServers.length ? h("div", { class: "hint" }, "请先在节点选择中勾选至少一个节点，再选择落地节点。") :
-            h("div", { class: "export-check-grid" }, policyServers.map((s) => {
-              const cb = h("input", { type: "checkbox", checked: sel.policy.landing.has(s.id), onchange: (e) => {
-                if (e.target.checked) { sel.policy.landing.add(s.id); sel.policy.entry.delete(s.id); }
-                else sel.policy.landing.delete(s.id);
+      if (existingNodes.length) {
+        nodeBody.push(h("div", { class: "card" },
+          h("div", { class: "card-head" },
+            h("div", null, h("div", { class: "card-title" }, "已有节点（无法管理）"), h("div", { class: "card-sub" }, "手动添加的外部节点，随配置照常导出")),
+            h("div", { class: "row wrap" }, badge(sel.existing.size + " / " + existingNodes.length, sel.existing.size ? "info" : "muted"), linkButton("管理", "#/existing", "sm"))),
+          h("div", { class: "card-body stack-sm" }, existingNodes.map((n) => {
+            const cb = h("input", { type: "checkbox", checked: sel.existing.has(n.id), onchange: (e) => { if (e.target.checked) sel.existing.add(n.id); else sel.existing.delete(n.id); paint(); } });
+            return h("label", { class: "check" }, cb, h("span", null,
+              h("span", { class: "strong" }, n.name), " ", badge("无法管理", "warn", true),
+              h("span", { class: "mono small muted" }, "  " + n.host + ":" + n.port + " · " + n.method)));
+          }))));
+      }
+
+      if (snap.overrideActive) {
+        nodeBody.push(h("div", { class: "export-policy-panel" },
+          banner("info", "输出覆写配置已启用", "自动为每个节点生成独立 Transit 组（include-all、exclude-filter 排除自身、包含 DIRECT），并写入 proxies+ / proxy-groups+ / proxy-groups* / dns.fake-ip-filter+；手动入口策略设置不会应用。")));
+      } else {
+        const policyPanel = (() => {
+          const toggle = h("input", { type: "checkbox", checked: sel.policy.enabled, disabled: !snap.anyChainFormat, onchange: (e) => { sel.policy.enabled = e.target.checked; paint(); } });
+          const children = [
+            h("label", { class: "check" }, toggle, h("span", null,
+              h("span", { class: "strong" }, "启用入口策略组（dialer-proxy / underlying-proxy）"),
+              h("div", { class: "small muted" }, "Cathrix 风格：生成独立 Transit select 组（含 DIRECT），落地节点经由该组选择入口；Mihomo 生成 dialer-proxy，Surge 生成 underlying-proxy。"))),
+          ];
+          if (!snap.anyChainFormat) {
+            children.push(h("div", { class: "hint" }, "当前所选格式不支持入口策略，仅 Mihomo YAML / Surge 可使用。"));
+            if (sel.policy.enabled) children.push(banner("warn", null, "入口策略保持勾选，但不会被写入当前格式文件；切换为 Mihomo / Surge 后将生效。"));
+            return h("div", { class: "export-policy-panel" }, children);
+          }
+          if (!sel.policy.enabled) {
+            children.push(h("div", { class: "hint" }, "未启用时直接导出节点本身，不生成入口策略组，也不写入 dialer-proxy / underlying-proxy。"));
+            return h("div", { class: "export-policy-panel" }, children);
+          }
+          children.push(h("div", { class: "form-grid" },
+            h("div", { class: "field" },
+              h("label", null, "策略组名称"),
+              h("input", { class: "input mono", type: "text", value: sel.policy.name, maxlength: "48", placeholder: EXPORT_DEFAULT_TRANSIT, autocomplete: "off", oninput: (e) => { sel.policy.name = e.target.value; } }),
+              h("div", { class: "hint" }, "留空使用 " + EXPORT_DEFAULT_TRANSIT + "；不能包含逗号、等号、引号、#、; 或换行，且不能与节点同名。")),
+            h("div", { class: "field" },
+              h("label", null, "入口策略模式"),
+              h("select", { class: "select", onchange: (e) => {
+                sel.policy.mode = e.target.value;
+                if (sel.policy.mode !== "selected") sel.policy.entry.clear();
                 paint();
-              } });
-              return h("label", { class: "check" }, cb, h("span", null,
-                h("span", { class: "strong" }, s.name),
-                h("span", { class: "mono small muted" }, "  " + (s.public_host || s.host) + ":" + s.proxy_port)));
-            })),
-          h("div", { class: "hint" }, "落地节点会写入 dialer-proxy / underlying-proxy 指向入口策略组；必须同时在已选节点中。")));
-        if (sel.policy.mode === "selected") {
-          const candidates = policyServers.filter((s) => !sel.policy.landing.has(s.id));
+              } },
+                h("option", { value: "include_all", selected: sel.policy.mode === "include_all" }, "include_all（Cathrix 风格：全部非落地节点 + DIRECT）"),
+                h("option", { value: "selected", selected: sel.policy.mode === "selected" }, "selected（仅指定入口候选节点 + DIRECT）")))));
+          const targets = [];
+          const seenTarget = new Set();
+          for (const s of servers) {
+            if (!universe.has(s.id) || seenTarget.has(s.id)) continue;
+            seenTarget.add(s.id);
+            targets.push({ id: s.id, name: s.name, host: s.public_host || s.host, port: s.proxy_port });
+          }
+          for (const n of existingNodes) {
+            if (!sel.existing.has(n.id) || seenTarget.has(n.id)) continue;
+            seenTarget.add(n.id);
+            targets.push({ id: n.id, name: n.name + "（已有）", host: n.host, port: n.port });
+          }
           children.push(h("div", { class: "field" },
-            h("label", null, "入口候选节点（" + sel.policy.entry.size + "）"),
-            !candidates.length ? h("div", { class: "hint" }, "没有可选入口候选；请至少勾选一个非落地节点，或将模式改为 include_all。") :
-              h("div", { class: "export-check-grid" }, candidates.map((s) => {
-                const cb = h("input", { type: "checkbox", checked: sel.policy.entry.has(s.id), onchange: (e) => { if (e.target.checked) sel.policy.entry.add(s.id); else sel.policy.entry.delete(s.id); paint(); } });
+            h("label", null, "落地节点（" + sel.policy.landing.size + "）"),
+            !targets.length ? h("div", { class: "hint" }, "请先在节点选择中勾选至少一个节点，再选择落地节点。") :
+              h("div", { class: "export-check-grid" }, targets.map((t) => {
+                const cb = h("input", { type: "checkbox", checked: sel.policy.landing.has(t.id), onchange: (e) => {
+                  if (e.target.checked) { sel.policy.landing.add(t.id); sel.policy.entry.delete(t.id); }
+                  else sel.policy.landing.delete(t.id);
+                  paint();
+                } });
                 return h("label", { class: "check" }, cb, h("span", null,
-                  h("span", { class: "strong" }, s.name),
-                  h("span", { class: "mono small muted" }, "  " + (s.public_host || s.host) + ":" + s.proxy_port)));
+                  h("span", { class: "strong" }, t.name),
+                  h("span", { class: "mono small muted" }, "  " + t.host + ":" + t.port)));
               })),
-            h("div", { class: "hint" }, "入口候选节点列入 Transit select 组（末尾附 DIRECT）；selected 模式至少选择一个，且不能与落地节点重合。")));
-        }
-        return h("div", { class: "export-policy-panel" }, children);
-      })();
-      nodeBody.push(policyPanel);
+            h("div", { class: "hint" }, "落地节点会写入 dialer-proxy / underlying-proxy 指向入口策略组；必须同时在已选节点中。")));
+          if (sel.policy.mode === "selected") {
+            const candidates = targets.filter((t) => !sel.policy.landing.has(t.id));
+            children.push(h("div", { class: "field" },
+              h("label", null, "入口候选节点（" + sel.policy.entry.size + "）"),
+              !candidates.length ? h("div", { class: "hint" }, "没有可选入口候选；请至少勾选一个非落地节点，或将模式改为 include_all。") :
+                h("div", { class: "export-check-grid" }, candidates.map((t) => {
+                  const cb = h("input", { type: "checkbox", checked: sel.policy.entry.has(t.id), onchange: (e) => { if (e.target.checked) sel.policy.entry.add(t.id); else sel.policy.entry.delete(t.id); paint(); } });
+                  return h("label", { class: "check" }, cb, h("span", null,
+                    h("span", { class: "strong" }, t.name),
+                    h("span", { class: "mono small muted" }, "  " + t.host + ":" + t.port)));
+                })),
+              h("div", { class: "hint" }, "入口候选节点列入 Transit select 组（末尾附 DIRECT）；selected 模式至少选择一个，且不能与落地节点重合。")));
+          }
+          return h("div", { class: "export-policy-panel" }, children);
+        })();
+        nodeBody.push(policyPanel);
+      }
 
       const card2 = h("div", { class: "card" },
         h("div", { class: "card-head" },
           h("div", null, h("div", { class: "card-title" }, "2. 选择节点与入口策略"),
-            h("div", { class: "card-sub" }, snap.entries.length ? snap.entries.map((e) => e.device.name + " " + e.servers.length + " 个节点").join(" · ") : "尚未选择节点"))),
+            h("div", { class: "card-sub" }, snap.entries.length ? snap.entries.map((e) => e.device.name + " " + e.servers.length + " 个节点").join(" · ") + (snap.existingSelected.length ? " · 已有节点 " + snap.existingSelected.length + " 个" : "") : (snap.existingSelected.length ? "已有节点 " + snap.existingSelected.length + " 个" : "尚未选择节点")))),
         h("div", { class: "card-body stack" }, nodeBody));
 
       const summaryRows = [];
       if (sel.mode === "single") {
         summaryRows.push(kv("设备", device ? device.name : "—"));
         summaryRows.push(kv("格式", exportFormatName(sel.format)));
-        summaryRows.push(kv("节点数量", String(snap.entries.length ? snap.entries[0].servers.length : 0)));
+        summaryRows.push(kv("节点数量", String(snap.nodeCount)));
+        if (snap.existingSelected.length) summaryRows.push(kv("其中已有节点", String(snap.existingSelected.length)));
+        summaryRows.push(kv("输出模式", snap.overrideActive ? "覆写配置 ([YAML] · 目标组 " + snap.overrideGroupClean + ")" : "完整配置"));
         summaryRows.push(kv("入口策略", policySummaryText(snap)));
-        summaryRows.push(kv("导出范围", "仅此设备已授权且生效的节点"));
+        summaryRows.push(kv("导出范围", "仅此设备已选托管节点与所选已有节点"));
       } else {
-        summaryRows.push(kv("导出模式", "批量 ZIP"));
+        summaryRows.push(kv("导出模式", "批量导出（写入同一文件）"));
         summaryRows.push(kv("设备", snap.entries.map((e) => e.device.name).join("、") || "—"));
-        summaryRows.push(kv("格式", snap.formats.map(exportFormatName).join("、") || "—"));
-        summaryRows.push(kv("节点选择", snap.entries.map((e) => e.device.name + " " + e.servers.length + " 个").join("；") || "—"));
-        summaryRows.push(kv("文件数量", String(snap.items.length)));
+        summaryRows.push(kv("格式", exportFormatName(sel.format)));
+        summaryRows.push(kv("节点数量", String(snap.nodeCount)));
+        if (snap.existingSelected.length) summaryRows.push(kv("其中已有节点", String(snap.existingSelected.length)));
+        summaryRows.push(kv("输出模式", snap.overrideActive ? "覆写配置 ([YAML] · 目标组 " + snap.overrideGroupClean + ")" : "完整配置"));
         summaryRows.push(kv("入口策略", policySummaryText(snap)));
-        summaryRows.push(kv("导出范围", "仅各设备已授权且生效的节点"));
+        summaryRows.push(kv("导出范围", "仅所选设备节点与所选已有节点"));
       }
       const summary = h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", { class: "card-title" }, "导出摘要")),
         h("div", { class: "card-body stack" },
           h("div", { class: "kv-table" }, summaryRows),
           snap.warnings.length ? h("div", { class: "stack-sm" }, snap.warnings.map((w) => banner("warn", null, w))) : null,
           snap.problems.length ? h("div", { class: "stack-sm" }, snap.problems.map((p) => banner("danger", null, p))) : null,
-          banner("danger", sel.mode === "batch" ? "导出的 ZIP 包含多个明文代理密钥文件" : "导出的文件包含明文代理密钥", "导出前会再次确认。导出内容只保存在当前页面内存与本机下载文件中；请勿上传到网盘、聊天工具或在线订阅转换服务。下载后建议执行 chmod 600 <文件>。"),
-          button(sel.mode === "batch" ? "批量导出明文配置（ZIP）…" : "导出明文配置…", "primary", openExportConfirm, { disabled: snap.problems.length > 0, icon: "export" }),
+          banner("danger", "导出的文件包含明文代理密钥", "导出前会再次确认。导出内容只保存在当前页面内存与本机下载文件中；请勿上传到网盘、聊天工具或在线订阅转换服务。下载后建议执行 chmod 600 <文件>。"),
+          button(sel.mode === "batch" ? "批量导出明文配置…" : "导出明文配置…", "primary", openExportConfirm, { disabled: snap.problems.length > 0, icon: "export" }),
           snap.problems.length ? h("div", { class: "hint" }, "请先解决上方红色提示后再导出。") : null,
           h("div", { class: "hint" }, "所有配置均在本机生成，不会上传到任何第三方订阅转换服务。")));
 
@@ -1716,89 +1858,63 @@
       const snap = makeSnapshot();
       if (snap.problems.length) { toast(snap.problems[0], "error"); paint(); return; }
       const isBatch = sel.mode === "batch";
-      const overview = isBatch
-        ? h("div", { class: "kv-table" },
-          kv("导出模式", "批量 ZIP"),
-          kv("设备", snap.entries.map((e) => e.device.name).join("、")),
-          kv("格式", snap.formats.map(exportFormatName).join("、")),
-          kv("文件数量", String(snap.items.length)),
-          kv("入口策略", policySummaryText(snap)))
-        : h("div", { class: "kv-table" },
+      const rows = isBatch
+        ? [
+          kv("导出模式", "批量导出（写入同一文件）"),
+          kv("设备", snap.entries.map((e) => e.device.name).join("、") || "—"),
+          kv("格式", exportFormatName(sel.format)),
+          kv("节点数量", String(snap.nodeCount)),
+          kv("其中已有节点", String(snap.existingSelected.length)),
+          kv("输出模式", snap.overrideActive ? "覆写配置 ([YAML] · 目标组 " + snap.overrideGroupClean + ")" : "完整配置"),
+          kv("入口策略", policySummaryText(snap)),
+        ]
+        : [
           kv("设备", snap.entries[0].device.name),
-          kv("格式", exportFormatName(snap.formats[0])),
-          kv("节点数量", String(snap.items[0].server_ids.length)),
-          kv("入口策略", policySummaryText(snap)));
+          kv("格式", exportFormatName(sel.format)),
+          kv("节点数量", String(snap.nodeCount)),
+          kv("其中已有节点", String(snap.existingSelected.length)),
+          kv("输出模式", snap.overrideActive ? "覆写配置 ([YAML] · 目标组 " + snap.overrideGroupClean + ")" : "完整配置"),
+          kv("入口策略", policySummaryText(snap)),
+        ];
       confirmDialog({
         title: isBatch ? "确认批量导出明文代理配置" : "确认导出明文代理配置",
         body: [
-          banner("danger", isBatch ? "即将生成包含多个明文密钥文件的 ZIP" : "即将显示明文 PSK", isBatch ? "每个文件包含对应设备的明文 PSK，可直接用于连接代理服务器。请确保当前屏幕与下载目录由你本人控制。" : "导出的配置包含服务器 PSK 与设备用户 PSK，可直接用于连接代理服务器。请确保当前屏幕与下载目录由你本人控制。"),
-          overview,
-          isBatch ? h("div", { class: "hint" }, "压缩包中每个文件权限标记为 0600；浏览器解压后仍请确认实际文件权限。") : null,
+          banner("danger", "即将生成包含明文密钥的配置文件", "配置包含服务器凭据、用户 PSK 或已有节点密码，可直接用于连接代理服务器。请确保当前屏幕与下载目录由你本人控制。"),
+          h("div", { class: "kv-table" }, rows),
+          snap.overrideActive ? banner("info", null, "将输出 [YAML] 增量覆写配置，用于合并进已有 Mihomo 配置文件。") : null,
         ],
-        confirmLabel: isBatch ? "确认并导出 ZIP" : "确认并导出明文配置",
+        confirmLabel: isBatch ? "确认并生成单文件" : "确认并导出明文配置",
         danger: true,
         requireText: "EXPORT",
         requireHint: isBatch ? "输入 EXPORT 以确认批量导出明文秘密配置" : "输入 EXPORT 以确认导出明文秘密配置",
         onConfirm: async () => {
+          const common = {
+            entry_policy: snap.policyBody,
+            existing_node_ids: snap.existingIds,
+            output_override: snap.overrideActive,
+            override_group: snap.overrideGroupClean,
+            confirm: "EXPORT",
+          };
           let res;
           if (isBatch) {
-            res = await api("POST", "/api/exports/batch", {
-              items: snap.items.map((it) => ({ device_id: it.device.id, format: it.format, server_ids: it.server_ids })),
-              entry_policy: snap.policyBody,
-              confirm: "EXPORT",
-            });
-            showBatchExportResult(res);
+            res = await api("POST", "/api/exports/batch", Object.assign({
+              format: sel.format,
+              items: snap.items.map((it) => ({ device_id: it.device.id, server_ids: it.server_ids })),
+            }, common));
           } else {
-            res = await api("POST", "/api/exports", {
+            res = await api("POST", "/api/exports", Object.assign({
               device_id: snap.items[0].device.id,
-              format: snap.items[0].format,
+              format: sel.format,
               server_ids: snap.items[0].server_ids,
-              entry_policy: snap.policyBody,
-              confirm: "EXPORT",
-            });
-            showExportResult(res);
+            }, common));
           }
+          showExportResult(res);
           return res;
         },
       });
     }
 
     paint();
-  }
-
-  function showBatchExportResult(res) {
-    const files = res.files || [];
-    const warnings = [];
-    const seen = new Set();
-    for (const f of files) for (const w of (f.warnings || [])) if (!seen.has(w)) { seen.add(w); warnings.push(w); }
-    const bytes = base64ToBytes(res.content_base64 || "");
-    const blob = new Blob([bytes], { type: res.content_type || "application/zip" });
-    const rows = files.map((f) => h("tr", null,
-      h("td", null,
-        h("div", { class: "mono small break" }, f.filename),
-        h("div", { class: "cell-sub" }, f.device_name || shortId(f.device_id))),
-      h("td", null, exportFormatName(f.format)),
-      h("td", null, String(f.server_count)),
-      h("td", null, f.entry_applied ? badge("已应用", "success") : badge("未应用", "muted")),
-      h("td", null, f.warnings && f.warnings.length ? h("span", { class: "small muted" }, f.warnings.length + " 条") : "—")));
-    const table = h("div", { class: "table-wrap" }, h("table", { class: "data" },
-      h("thead", null, h("tr", null, ["文件 / 设备", "格式", "节点", "入口策略", "提示"].map((x) => h("th", null, x)))),
-      h("tbody", null, rows)));
-    const closeBtn = button("关闭并清除", "", () => modal.close());
-    const dlBtn = button("下载 ZIP", "primary", () => downloadBlob(res.filename, blob), { icon: "export" });
-    const modal = openModal({
-      title: "批量配置已生成", subtitle: res.filename + " · " + formatBytes(res.size), size: "wide", dismissible: false,
-      body: [
-        warnings.length ? h("div", { class: "stack-sm" }, warnings.map((w) => banner("warn", null, w))) : null,
-        banner("danger", "此压缩包包含多个明文密钥文件", "仅保存在当前页面内存与本机下载文件中；关闭此窗口后即从界面清除。请妥善保管下载的 ZIP 与解压后的文件（建议 chmod 600），不要上传到第三方订阅转换服务。"),
-        h("div", { class: "kv-table" }, kv("压缩包", res.filename), kv("大小", formatBytes(res.size)), kv("文件数量", String(files.length))),
-        table,
-      ],
-      footer: [closeBtn, dlBtn],
-      onClose: () => { res.content_base64 = ""; bytes.fill(0); },
-    });
-    downloadBlob(res.filename, blob);
-    toast("已生成 " + res.filename + "（" + files.length + " 个文件），并触发浏览器下载", "info", 5000);
   }
 
   function showExportResult(res) {
@@ -1812,7 +1928,7 @@
       title: "配置已生成", subtitle: res.filename, size: "wide", dismissible: false,
       body: [
         warnings.length ? h("div", { class: "stack-sm" }, warnings.map((w) => banner("warn", null, w))) : null,
-        banner("danger", "此内容包含明文密钥", "仅保存在当前页面内存中；关闭此窗口后即从界面清除。请妥善保管下载后的文件（建议 chmod 600），不要上传到第三方订阅转换服务。"),
+        banner("danger", "此内容包含明文密钥", "仅保存在当前页面内存中；关闭此窗口后即从界面清除。请妥善保管下载后的文件（建议 chmod 600，覆写配置请合并到你的本地 Mihomo 配置文件），不要上传到第三方订阅转换服务。"),
         area,
       ],
       footer: [closeBtn, copyBtn, dlBtn],
