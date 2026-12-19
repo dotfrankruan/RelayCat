@@ -25,6 +25,7 @@ const (
 	TypeConfigVersion = "config_version"
 	TypeTask          = "task"
 	TypeSetting       = "setting"
+	TypeExistingNode  = "existing_node"
 )
 
 const settingsID = "security"
@@ -151,6 +152,43 @@ func (s *Store) ListDevices(ctx context.Context) ([]model.Device, error) {
 // initial creation; normal lifecycle uses status=revoked.
 func (s *Store) DeleteDevice(ctx context.Context, id string) error {
 	return s.db.DeleteRecord(ctx, TypeDevice, id)
+}
+
+// --- Existing / unmanaged nodes ---
+
+func (s *Store) SaveExistingNode(ctx context.Context, n *model.ExistingNode) error {
+	n.UpdatedAt = s.now().UTC()
+	if n.CreatedAt.IsZero() {
+		n.CreatedAt = n.UpdatedAt
+	}
+	return s.save(ctx, TypeExistingNode, n.ID, n)
+}
+
+func (s *Store) GetExistingNode(ctx context.Context, id string) (*model.ExistingNode, error) {
+	var n model.ExistingNode
+	if err := s.load(ctx, TypeExistingNode, id, &n); err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func (s *Store) ListExistingNodes(ctx context.Context) ([]model.ExistingNode, error) {
+	out := []model.ExistingNode{}
+	err := s.list(ctx, TypeExistingNode, func() any { return &model.ExistingNode{} }, func(v any) error {
+		out = append(out, *v.(*model.ExistingNode))
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, err
+}
+
+func (s *Store) DeleteExistingNode(ctx context.Context, id string) error {
+	return s.db.DeleteRecord(ctx, TypeExistingNode, id)
 }
 
 // --- Credentials ---

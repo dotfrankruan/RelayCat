@@ -88,6 +88,40 @@ type Device struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+// ExistingNode is a manually added, unmanaged Shadowsocks node. Its
+// password is secret and only leaves the encrypted record during export.
+type ExistingNode struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Host      string    `json:"host"`
+	Port      int       `json:"port"`
+	Method    string    `json:"method"`
+	Password  string    `json:"password"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ExistingNodeView is the redacted API view for an unmanaged node.
+type ExistingNodeView struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Host      string    `json:"host"`
+	Port      int       `json:"port"`
+	Method    string    `json:"method"`
+	Managed   bool      `json:"managed"`
+	Unmanaged bool      `json:"unmanaged"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Redacted strips the stored password and marks the node as unmanaged.
+func (n ExistingNode) Redacted() ExistingNodeView {
+	return ExistingNodeView{
+		ID: n.ID, Name: n.Name, Host: n.Host, Port: n.Port, Method: n.Method,
+		Managed: false, Unmanaged: true, CreatedAt: n.CreatedAt, UpdatedAt: n.UpdatedAt,
+	}
+}
+
 // Credential grants one device access to one server via a unique SIP023 user
 // name and a unique SS2022 PSK of the server's key length. PSK is secret.
 type Credential struct {

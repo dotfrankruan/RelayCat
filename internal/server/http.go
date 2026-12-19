@@ -25,6 +25,7 @@ import (
 
 	"relaycat/internal/audit"
 	"relaycat/internal/auth"
+	"relaycat/internal/export"
 	"relaycat/internal/model"
 	"relaycat/internal/provision"
 	"relaycat/internal/store"
@@ -42,15 +43,16 @@ const (
 
 // Deps are the collaborators of the HTTP server.
 type Deps struct {
-	Vault        *vault.Manager
-	Store        *store.Store
-	Audit        *audit.Logger
-	Tasks        *tasks.Manager
-	Provision    *provision.Service
-	AllowedHosts []string
-	AppVersion   string
-	Now          func() time.Time
-	Logger       *slog.Logger
+	Vault            *vault.Manager
+	Store            *store.Store
+	Audit            *audit.Logger
+	Tasks            *tasks.Manager
+	Provision        *provision.Service
+	AllowedHosts     []string
+	AppVersion       string
+	Now              func() time.Time
+	Logger           *slog.Logger
+	ResolveIPVersion func(ctx context.Context, host string) string
 }
 
 // Server is the RelayCat Dashboard HTTP server.
@@ -63,11 +65,12 @@ type Server struct {
 	AppVersion string
 	Logger     *slog.Logger
 
-	allowedHosts map[string]struct{}
-	sessions     *auth.SessionStore
-	limiter      *auth.UnlockLimiter
-	static       http.Handler
-	now          func() time.Time
+	allowedHosts     map[string]struct{}
+	sessions         *auth.SessionStore
+	limiter          *auth.UnlockLimiter
+	static           http.Handler
+	now              func() time.Time
+	resolveIPVersion func(ctx context.Context, host string) string
 
 	probesMu sync.Mutex
 	probes   map[string]*pendingProbe
@@ -89,6 +92,10 @@ func New(deps Deps) (*Server, error) {
 	if now == nil {
 		now = time.Now
 	}
+	resolveIPVersion := deps.ResolveIPVersion
+	if resolveIPVersion == nil {
+		resolveIPVersion = export.DetectIPVersion
+	}
 	logger := deps.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -97,7 +104,7 @@ func New(deps Deps) (*Server, error) {
 		Vault: deps.Vault, Store: deps.Store, Audit: deps.Audit, Tasks: deps.Tasks, Provision: deps.Provision,
 		AppVersion: deps.AppVersion, Logger: logger,
 		allowedHosts: map[string]struct{}{}, sessions: auth.NewSessionStore(now),
-		limiter: auth.NewUnlockLimiter(now), static: web.Handler(), now: now,
+		limiter: auth.NewUnlockLimiter(now), static: web.Handler(), now: now, resolveIPVersion: resolveIPVersion,
 		probes: map[string]*pendingProbe{},
 	}
 	for _, h := range deps.AllowedHosts {
@@ -176,6 +183,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/credentials", s.protected(s.handleGrantAccess))
 	mux.HandleFunc("POST /api/credentials/{id}/rotate", s.protected(s.handleRotateCredential))
 	mux.HandleFunc("DELETE /api/credentials/{id}", s.protected(s.handleRevokeCredential))
+
+	mux.HandleFunc("GET /api/existing-nodes", s.protected(s.handleListExistingNodes))
+	mux.HandleFunc("POST /api/existing-nodes", s.protected(s.handleCreateExistingNode))
+	mux.HandleFunc("DELETE /api/existing-nodes/{id}", s.protected(s.handleDeleteExistingNode))
 
 	mux.HandleFunc("POST /api/exports", s.protected(s.handleExport))
 	mux.HandleFunc("POST /api/exports/batch", s.protected(s.handleBatchExport))

@@ -79,6 +79,10 @@ func cmdExport(args []string) error {
 	serversArg := fs.String("servers", "", "comma-separated server IDs or names (default: all active grants for the device)")
 	outFlag := fs.String("out", "", "output file (default: ./relaycat-<device>-<format>-<timestamp>.<ext>)")
 	force := fs.Bool("force", false, "overwrite destination if it exists")
+	outputOverride := fs.Bool("output-override", false, "emit a [YAML] override/mixin patch (Mihomo only)")
+	overrideGroup := fs.String("override-group", "Proxies", "target main proxy-group name used by --output-override")
+	var existingArgs refList
+	fs.Var(&existingArgs, "existing", "existing/unmanaged node IDs or names to include; repeatable or comma-separated")
 	var entries entryPairs
 	fs.Var(&entries, "entry", "legacy shorthand landing=entry (server IDs or names); sets selected mode; repeatable")
 	transitName := fs.String("transit-name", "", "entry policy group name (default \"RelayCat Transit\")")
@@ -165,6 +169,10 @@ func cmdExport(args []string) error {
 	if err != nil {
 		return err
 	}
+	existingNodes, err := st.ListExistingNodes(ctx)
+	if err != nil {
+		return err
+	}
 	serverByID := map[string]*model.Server{}
 	serverByLowerName := map[string]*model.Server{}
 	for i := range servers {
@@ -177,6 +185,27 @@ func cmdExport(args []string) error {
 			return s
 		}
 		return serverByLowerName[strings.ToLower(ref)]
+	}
+	existingByID := map[string]*model.ExistingNode{}
+	existingByLowerName := map[string][]*model.ExistingNode{}
+	for i := range existingNodes {
+		n := existingNodes[i]
+		existingByID[n.ID] = &n
+		key := strings.ToLower(n.Name)
+		existingByLowerName[key] = append(existingByLowerName[key], &n)
+	}
+	resolveExisting := func(ref string) (*model.ExistingNode, error) {
+		if n := existingByID[ref]; n != nil {
+			return n, nil
+		}
+		matches := existingByLowerName[strings.ToLower(ref)]
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("existing node %q not found", ref)
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("existing node name %q is ambiguous; use an ID", ref)
+		}
+		return matches[0], nil
 	}
 	activeCred := map[string]model.Credential{}
 	for _, c := range creds {
@@ -238,6 +267,44 @@ func cmdExport(args []string) error {
 		}
 		nodes = append(nodes, export.Node{Name: name, ServerName: s.Name, Host: host, Port: s.ProxyPort, Method: s.Method, ServerPSK: s.ServerPSK, UserPSK: cred.PSK})
 	}
+	chosenExisting := make([]*model.ExistingNode, 0, len(existingArgs))
+	seenExisting := map[string]bool{}
+	for _, ref := range existingArgs {
+		n, err := resolveExisting(ref)
+		if err != nil {
+			return err
+		}
+		if seenExisting[n.ID] {
+			return fmt.Errorf("duplicate existing node %q", ref)
+		}
+		seenExisting[n.ID] = true
+		chosenExisting = append(chosenExisting, n)
+	}
+	keyNodeName := map[string]string{}
+	for id, name := range nodeName {
+		keyNodeName[id] = name
+	}
+	for _, n := range chosenExisting {
+		name := export.MakeUniqueName(n.Name, usedNames)
+		nodeName[n.ID] = name
+		keyNodeName[n.ID] = name
+		nodes = append(nodes, export.Node{Name: name, ServerName: n.Name, Host: n.Host, Port: n.Port, Method: n.Method, Password: n.Password})
+	}
+	if len(nodes) == 0 {
+		return errors.New("no nodes selected: choose at least one --servers entry or --existing node")
+	}
+	ipCache := map[string]string{}
+	for i := range nodes {
+		host := nodes[i].Host
+		v, ok := ipCache[host]
+		if !ok {
+			lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			v = export.DetectIPVersion(lookupCtx, host)
+			cancel()
+			ipCache[host] = v
+		}
+		nodes[i].IPVersion = v
+	}
 	landingRefs := append([]string(nil), transitLanding...)
 	entryRefs := append([]string(nil), transitEntry...)
 	for _, pair := range entries {
@@ -276,16 +343,26 @@ func cmdExport(args []string) error {
 			seen := map[string]bool{}
 			names := make([]string, 0, len(refs))
 			for _, ref := range refs {
-				srv := resolveServer(ref)
-				if srv == nil {
-					return nil, fmt.Errorf("unknown %s server %q", label, ref)
+				key := ""
+				display := ref
+				if srv := resolveServer(ref); srv != nil {
+					key, display = srv.ID, srv.Name
+				} else if n := existingByID[ref]; n != nil {
+					key, display = n.ID, n.Name
+				} else if matches := existingByLowerName[strings.ToLower(ref)]; len(matches) == 1 {
+					key, display = matches[0].ID, matches[0].Name
+				} else if len(matches) > 1 {
+					return nil, fmt.Errorf("ambiguous %s existing node name %q; use an ID", label, ref)
 				}
-				name, ok := nodeName[srv.ID]
+				if key == "" {
+					return nil, fmt.Errorf("unknown %s node %q", label, ref)
+				}
+				name, ok := keyNodeName[key]
 				if !ok {
-					return nil, fmt.Errorf("%s server %q is not in the exported selection", label, srv.Name)
+					return nil, fmt.Errorf("%s node %q is not in the exported selection", label, display)
 				}
-				if !seen[srv.ID] {
-					seen[srv.ID] = true
+				if !seen[key] {
+					seen[key] = true
 					names = append(names, name)
 				}
 			}
@@ -310,7 +387,10 @@ func cmdExport(args []string) error {
 		}
 		transit = &export.TransitPolicy{Name: *transitName, Mode: export.EntryMode(mode), EntryNames: entryNames, LandingNames: landingNames}
 	}
-	res, err := export.Generate(export.Options{DeviceName: device.Name, Format: format, Nodes: nodes, Transit: transit})
+	res, err := export.Generate(export.Options{
+		DeviceName: device.Name, Format: format, Nodes: nodes, Transit: transit,
+		OutputOverride: *outputOverride, OverrideGroup: *overrideGroup,
+	})
 	if err != nil {
 		return err
 	}
@@ -319,6 +399,12 @@ func cmdExport(args []string) error {
 		outPath = res.Filename
 	}
 	fmt.Fprintf(os.Stderr, "Device: %s (%s)\nFormat: %s\nNodes: %d (%s)\n", device.Name, device.ID, format, len(nodes), strings.Join(nodeNameList(nodes), ", "))
+	if len(chosenExisting) > 0 {
+		fmt.Fprintf(os.Stderr, "Existing (unmanaged) nodes included: %d\n", len(chosenExisting))
+	}
+	if *outputOverride {
+		fmt.Fprintf(os.Stderr, "Output mode: [YAML] override patch targeting group %q\n", strings.TrimSpace(*overrideGroup))
+	}
 	if transit != nil {
 		fmt.Fprintf(os.Stderr, "Entry policy: %s (%s; landings: %s; entries: %s)\n", transit.Name, transit.Mode, strings.Join(transit.LandingNames, ", "), strings.Join(transit.EntryNames, ", "))
 	}

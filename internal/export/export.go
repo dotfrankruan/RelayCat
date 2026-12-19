@@ -5,6 +5,7 @@
 package export
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -67,7 +68,79 @@ func ValidFormat(f Format) bool {
 	return false
 }
 
-// Node is one server/device credential ready for export. Secrets stay in memory.
+// IPVersion values emitted for Mihomo proxies.
+const (
+	IPVersionDual = "dual"
+	IPVersionIPv4 = "ipv4"
+	IPVersionIPv6 = "ipv6"
+)
+
+// IPLookup resolves a hostname to IP addresses. It exists so IP stack
+// detection can be deterministic in tests.
+type IPLookup func(ctx context.Context, host string) ([]net.IP, error)
+
+// DetectIPVersionWith classifies a proxy host as dual-stack, IPv4-only or
+// IPv6-only using lookup. Unknown/unresolvable hosts default to dual so the
+// client can choose either family at connect time.
+func DetectIPVersionWith(ctx context.Context, host string, lookup IPLookup) string {
+	host = strings.TrimSpace(host)
+	unbracketed := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if ip := net.ParseIP(unbracketed); ip != nil {
+		if ip.To4() != nil {
+			return IPVersionIPv4
+		}
+		return IPVersionIPv6
+	}
+	if lookup == nil {
+		lookup = func(ctx context.Context, h string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(ctx, "ip", h)
+		}
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, err := lookup(lookupCtx, host)
+	if err != nil || len(ips) == 0 {
+		return IPVersionDual
+	}
+	fakeRange4 := &net.IPNet{IP: net.IPv4(198, 18, 0, 0), Mask: net.CIDRMask(15, 32)}
+	fakeRange6 := &net.IPNet{IP: net.ParseIP("fdfe:dcba:9876::"), Mask: net.CIDRMask(48, 128)}
+	has4, has6 := false, false
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		// Local fake-IP/TUN DNS intercepts proxy domains with 198.18.0.0/15
+		// (or the default Mihomo fake-ip-range6). That says nothing about the
+		// server's real stack, so keep dual instead of misclassifying it.
+		if fakeRange4.Contains(ip) || fakeRange6.Contains(ip) {
+			return IPVersionDual
+		}
+		if ip.To4() != nil {
+			has4 = true
+		} else {
+			has6 = true
+		}
+	}
+	switch {
+	case has4 && has6:
+		return IPVersionDual
+	case has4:
+		return IPVersionIPv4
+	case has6:
+		return IPVersionIPv6
+	default:
+		return IPVersionDual
+	}
+}
+
+// DetectIPVersion classifies host using the system resolver.
+func DetectIPVersion(ctx context.Context, host string) string {
+	return DetectIPVersionWith(ctx, host, nil)
+}
+
+// Node is one proxy node credential ready for export. Secrets stay in memory.
+// Managed RelayCat nodes carry ServerPSK/UserPSK (composite SIP023 password);
+// existing/unmanaged nodes carry a complete Password instead.
 type Node struct {
 	Name       string `json:"name"`
 	ServerName string `json:"server_name"`
@@ -76,15 +149,19 @@ type Node struct {
 	Method     string `json:"method"`
 	ServerPSK  string `json:"-"`
 	UserPSK    string `json:"-"`
+	Password   string `json:"-"`
+	IPVersion  string `json:"ip_version,omitempty"`
 }
 
 // Options configures an export.
 type Options struct {
-	DeviceName string
-	Format     Format
-	Nodes      []Node
-	Transit    *TransitPolicy
-	Now        time.Time
+	DeviceName     string
+	Format         Format
+	Nodes          []Node
+	Transit        *TransitPolicy
+	OutputOverride bool
+	OverrideGroup  string
+	Now            time.Time
 }
 
 // Result is the generated plaintext configuration. Callers must treat it as a
@@ -176,6 +253,74 @@ func cleanComment(s string) string {
 	return strings.TrimSpace(s)
 }
 
+var ssMethodPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,39}$`)
+
+func validateNodeMethod(method string) error {
+	if !ssMethodPattern.MatchString(method) {
+		return fmt.Errorf("invalid shadowsocks cipher %q", method)
+	}
+	return nil
+}
+
+// validateStandalonePassword enforces a printable, single-line password that is
+// safe to interpolate into Mihomo YAML, Surge INI-style lines and share URIs.
+func validateStandalonePassword(password string) error {
+	if password == "" || len(password) > 256 || strings.TrimSpace(password) != password {
+		return errors.New("password must be 1..256 characters without surrounding whitespace")
+	}
+	for _, r := range password {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' || r == ',' {
+			return errors.New("password must be single-line and must not contain double quotes, backslashes or commas")
+		}
+	}
+	return nil
+}
+
+// ValidateExistingNodeInput validates a manually added/unmanaged node before
+// it is stored. Passwords are never logged or returned by callers.
+func ValidateExistingNodeInput(name, host, method, password string, port int) error {
+	if name == "" || SanitizePolicyName(name) != name {
+		return errors.New("节点名称必须为 1..48 个字符，且不能包含逗号、等号、引号、#、; 或换行")
+	}
+	if err := validateHostPort(host, port); err != nil {
+		return err
+	}
+	if err := validateNodeMethod(method); err != nil {
+		return err
+	}
+	if err := validateStandalonePassword(password); err != nil {
+		return err
+	}
+	if ss2022.SupportedMethod(method) {
+		if _, _, err := ss2022.ParseCompositePassword(method, password); err == nil {
+			return nil
+		}
+		if err := ss2022.ValidateKey(method, password); err != nil {
+			return errors.New("SS2022 节点密码必须为 Base64 密钥或 serverPSK:userPSK 组合密码")
+		}
+	}
+	return nil
+}
+
+func normalizeNodeIPVersion(v string) string {
+	switch v {
+	case IPVersionDual, IPVersionIPv4, IPVersionIPv6:
+		return v
+	default:
+		if strings.TrimSpace(v) == "" {
+			return IPVersionDual
+		}
+		return v
+	}
+}
+
+func nodePassword(n Node) string {
+	if n.Password != "" {
+		return n.Password
+	}
+	return n.ServerPSK + ":" + n.UserPSK
+}
+
 func validateNodes(nodes []Node) error {
 	if len(nodes) == 0 {
 		return errors.New("at least one node is required")
@@ -194,11 +339,35 @@ func validateNodes(nodes []Node) error {
 		byName[n.Name] = n
 	}
 	for _, n := range nodes {
-		if _, _, err := ss2022.ParseCompositePassword(n.Method, n.ServerPSK+":"+n.UserPSK); err != nil {
-			return fmt.Errorf("node %q has invalid SS2022 credentials: %w", n.Name, err)
+		switch normalizeNodeIPVersion(n.IPVersion) {
+		case IPVersionDual, IPVersionIPv4, IPVersionIPv6:
+		default:
+			return fmt.Errorf("node %q has invalid ip-version %q", n.Name, n.IPVersion)
 		}
 		if err := validateHostPort(n.Host, n.Port); err != nil {
 			return fmt.Errorf("node %q: %w", n.Name, err)
+		}
+		if n.Password != "" {
+			if n.ServerPSK != "" || n.UserPSK != "" {
+				return fmt.Errorf("node %q cannot combine full Password with ServerPSK/UserPSK", n.Name)
+			}
+			if err := validateNodeMethod(n.Method); err != nil {
+				return fmt.Errorf("node %q: %w", n.Name, err)
+			}
+			if err := validateStandalonePassword(n.Password); err != nil {
+				return fmt.Errorf("node %q: %w", n.Name, err)
+			}
+			if ss2022.SupportedMethod(n.Method) {
+				if _, _, err := ss2022.ParseCompositePassword(n.Method, n.Password); err != nil {
+					if kerr := ss2022.ValidateKey(n.Method, n.Password); kerr != nil {
+						return fmt.Errorf("node %q has invalid SS2022 password", n.Name)
+					}
+				}
+			}
+			continue
+		}
+		if _, _, err := ss2022.ParseCompositePassword(n.Method, n.ServerPSK+":"+n.UserPSK); err != nil {
+			return fmt.Errorf("node %q has invalid SS2022 credentials: %w", n.Name, err)
 		}
 	}
 	return nil
@@ -333,9 +502,16 @@ func Generate(opts Options) (Result, error) {
 	if err := validateNodes(opts.Nodes); err != nil {
 		return Result{}, err
 	}
-	transit, err := normalizeTransit(opts.Transit, opts.Nodes)
-	if err != nil {
-		return Result{}, fmt.Errorf("入口策略无效：%w", err)
+	if opts.OutputOverride && opts.Format != FormatMihomo {
+		return Result{}, errors.New("输出覆写配置仅支持 Mihomo YAML")
+	}
+	var transit *TransitPolicy
+	var err error
+	if !opts.OutputOverride {
+		transit, err = normalizeTransit(opts.Transit, opts.Nodes)
+		if err != nil {
+			return Result{}, fmt.Errorf("入口策略无效：%w", err)
+		}
 	}
 	now := opts.Now
 	if now.IsZero() {
@@ -351,26 +527,34 @@ func Generate(opts Options) (Result, error) {
 		ctype    string
 		warnings []string
 	)
-	hasChain := transit != nil
-	switch opts.Format {
-	case FormatMihomo:
-		content, err = renderMihomo(device, opts.Nodes, transit)
+	hasChain := transit != nil || opts.OutputOverride
+	if opts.OutputOverride {
+		content, err = renderMihomoOverride(device, opts.Nodes, opts.OverrideGroup)
 		ext, ctype = "yaml", "text/yaml; charset=utf-8"
-	case FormatSurge:
-		content, err = renderSurge(device, opts.Nodes, transit)
-		ext, ctype = "conf", "text/plain; charset=utf-8"
-	case FormatSIP002:
-		content, warnings = renderURIs(opts.Nodes, false)
-		ext, ctype = "txt", "text/plain; charset=utf-8"
-		if hasChain {
-			warnings = append(warnings, "SIP002 / SIP022 分享链接不包含入口策略/链式代理（dialer-proxy / underlying-proxy）信息。")
+		if opts.Transit != nil {
+			warnings = append(warnings, "输出覆写配置会自动为每个节点生成独立 Transit 组，入口策略设置已忽略。")
 		}
-	case FormatShadowrocket:
-		content, warnings = renderURIs(opts.Nodes, true)
-		ext, ctype = "txt", "text/plain; charset=utf-8"
-		warnings = append(warnings, "Shadowrocket 兼容格式使用 URL-safe Base64 userinfo，以绕过部分 Shadowrocket 版本对百分号编码 SS2022 链接的兼容问题；导入后请验证连通性。")
-		if hasChain {
-			warnings = append(warnings, "Shadowrocket 链接不包含入口策略/链式代理信息。")
+	} else {
+		switch opts.Format {
+		case FormatMihomo:
+			content, err = renderMihomo(device, opts.Nodes, transit)
+			ext, ctype = "yaml", "text/yaml; charset=utf-8"
+		case FormatSurge:
+			content, err = renderSurge(device, opts.Nodes, transit)
+			ext, ctype = "conf", "text/plain; charset=utf-8"
+		case FormatSIP002:
+			content, warnings = renderURIs(opts.Nodes, false)
+			ext, ctype = "txt", "text/plain; charset=utf-8"
+			if hasChain {
+				warnings = append(warnings, "SIP002 / SIP022 分享链接不包含入口策略/链式代理（dialer-proxy / underlying-proxy）信息。")
+			}
+		case FormatShadowrocket:
+			content, warnings = renderURIs(opts.Nodes, true)
+			ext, ctype = "txt", "text/plain; charset=utf-8"
+			warnings = append(warnings, "Shadowrocket 兼容格式使用 URL-safe Base64 userinfo，以绕过部分 Shadowrocket 版本对百分号编码 SS2022 链接的兼容问题；导入后请验证连通性。")
+			if hasChain {
+				warnings = append(warnings, "Shadowrocket 链接不包含入口策略/链式代理信息。")
+			}
 		}
 	}
 	if err != nil {
@@ -396,6 +580,7 @@ type mihomoProxy struct {
 	Port        int          `yaml:"port"`
 	Cipher      string       `yaml:"cipher"`
 	Password    quotedString `yaml:"password"`
+	IPVersion   string       `yaml:"ip-version"`
 	UDP         bool         `yaml:"udp"`
 	DialerProxy quotedString `yaml:"dialer-proxy,omitempty"`
 }
@@ -434,6 +619,21 @@ type mihomoConfig struct {
 // buildFakeIPFilter mirrors the important part of the Cathrix-style Mihomo
 // mixin: the proxy servers' own domains must never be answered with a fake IP,
 // otherwise dialing the upstream proxy loops back into the local TUN.
+func buildProxyDomainFilter(nodes []Node) []quotedString {
+	seen := map[string]bool{}
+	out := make([]quotedString, 0, len(nodes))
+	for _, n := range nodes {
+		host := strings.TrimSpace(n.Host)
+		// IP literals are not resolved through fake-IP DNS.
+		if host == "" || net.ParseIP(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")) != nil || seen[host] {
+			continue
+		}
+		seen[host] = true
+		out = append(out, quotedString(host))
+	}
+	return out
+}
+
 func buildFakeIPFilter(nodes []Node) []quotedString {
 	seen := map[string]bool{}
 	out := make([]quotedString, 0, len(nodes)+6)
@@ -448,11 +648,8 @@ func buildFakeIPFilter(nodes []Node) []quotedString {
 	for _, base := range []string{"localhost", "*.lan", "*.local", "+.local", "+.msftconnecttest.com", "+.msftncsi.com"} {
 		add(base)
 	}
-	for _, n := range nodes {
-		// IP literals are not resolved through fake-IP DNS; adding them is harmless but noisy.
-		if net.ParseIP(n.Host) == nil {
-			add(n.Host)
-		}
+	for _, q := range buildProxyDomainFilter(nodes) {
+		add(string(q))
 	}
 	return out
 }
@@ -480,7 +677,7 @@ func renderMihomo(device string, nodes []Node, transit *TransitPolicy) (string, 
 	for _, n := range nodes {
 		proxy := mihomoProxy{
 			Name: quotedString(n.Name), Type: "ss", Server: quotedString(n.Host), Port: n.Port,
-			Cipher: n.Method, Password: quotedString(n.ServerPSK + ":" + n.UserPSK), UDP: true,
+			Cipher: n.Method, Password: quotedString(nodePassword(n)), IPVersion: normalizeNodeIPVersion(n.IPVersion), UDP: true,
 		}
 		if landing[n.Name] {
 			proxy.DialerProxy = quotedString(transit.Name)
@@ -520,6 +717,119 @@ func renderMihomo(device string, nodes []Node, transit *TransitPolicy) (string, 
 	return header + string(body), nil
 }
 
+type mihomoOverrideGroupSet struct {
+	PlusProxies []quotedString `yaml:"+proxies"`
+}
+
+type mihomoOverrideStar struct {
+	Where struct {
+		Name quotedString `yaml:"name"`
+	} `yaml:"where"`
+	Set mihomoOverrideGroupSet `yaml:"set"`
+}
+
+type mihomoOverrideDNS struct {
+	FakeIPFilterPlus []quotedString `yaml:"fake-ip-filter+"`
+}
+
+type mihomoOverrideConfig struct {
+	ProxiesPlus []mihomoProxy      `yaml:"proxies+"`
+	GroupsPlus  []mihomoGroup      `yaml:"proxy-groups+"`
+	GroupsStar  mihomoOverrideStar `yaml:"proxy-groups*"`
+	DNS         *mihomoOverrideDNS `yaml:"dns,omitempty"`
+}
+
+func uniqueOverrideTransitName(nodeName string, used map[string]bool) string {
+	base := []rune(strings.TrimSpace(nodeName))
+	if len(base) > 32 {
+		base = base[:32]
+	}
+	prefix := strings.TrimSpace(string(base))
+	if prefix == "" {
+		prefix = "Node"
+	}
+	full := SanitizePolicyName(prefix + " Transit")
+	name := full
+	for i := 2; used[name]; i++ {
+		suffix := fmt.Sprintf("-%d", i)
+		room := 48 - len([]rune(suffix))
+		head := []rune(full)
+		if len(head) > room {
+			head = head[:room]
+		}
+		name = SanitizePolicyName(strings.TrimSpace(string(head)) + suffix)
+	}
+	used[name] = true
+	return name
+}
+
+// ValidateOverrideGroup validates a user-supplied target proxy-group name.
+func ValidateOverrideGroup(raw string) error {
+	_, err := cleanOverrideGroup(raw)
+	return err
+}
+
+func cleanOverrideGroup(raw string) (string, error) {
+	group := strings.TrimSpace(raw)
+	if group == "" {
+		group = "Proxies"
+	}
+	if len([]rune(group)) > 128 {
+		return "", errors.New("覆写目标策略组名称不能超过 128 个字符")
+	}
+	for _, r := range group {
+		if r == '\r' || r == '\n' || unicode.IsControl(r) {
+			return "", errors.New("覆写目标策略组名称不能包含控制字符或换行")
+		}
+	}
+	return group, nil
+}
+
+// renderMihomoOverride renders a [YAML] patch/mixin targeting an existing
+// Mihomo profile: proxies+ appends RelayCat nodes, proxy-groups+ adds one
+// self-excluding Transit group per landing node, proxy-groups* appends those
+// nodes to the user's target group, and dns.fake-ip-filter+ keeps proxy
+// domains on real DNS.
+func renderMihomoOverride(device string, nodes []Node, targetGroup string) (string, error) {
+	target, err := cleanOverrideGroup(targetGroup)
+	if err != nil {
+		return "", err
+	}
+	used := make(map[string]bool, len(nodes)*2)
+	for _, n := range nodes {
+		used[n.Name] = true
+	}
+	cfg := mihomoOverrideConfig{
+		ProxiesPlus: make([]mihomoProxy, 0, len(nodes)),
+		GroupsPlus:  make([]mihomoGroup, 0, len(nodes)),
+	}
+	names := make([]quotedString, 0, len(nodes))
+	for _, n := range nodes {
+		groupName := uniqueOverrideTransitName(n.Name, used)
+		cfg.ProxiesPlus = append(cfg.ProxiesPlus, mihomoProxy{
+			Name: quotedString(n.Name), Type: "ss", Server: quotedString(n.Host), Port: n.Port,
+			Cipher: n.Method, Password: quotedString(nodePassword(n)), IPVersion: normalizeNodeIPVersion(n.IPVersion),
+			UDP: true, DialerProxy: quotedString(groupName),
+		})
+		cfg.GroupsPlus = append(cfg.GroupsPlus, mihomoGroup{
+			Name: quotedString(groupName), Type: "select", IncludeAll: true,
+			ExcludeFilter: quotedString(excludeFilterRegex([]string{n.Name})),
+			Proxies:       []quotedString{"DIRECT"},
+		})
+		names = append(names, quotedString(n.Name))
+	}
+	cfg.GroupsStar.Where.Name = quotedString(target)
+	cfg.GroupsStar.Set.PlusProxies = names
+	if domains := buildProxyDomainFilter(nodes); len(domains) > 0 {
+		cfg.DNS = &mihomoOverrideDNS{FakeIPFilterPlus: domains}
+	}
+	body, err := yaml.Marshal(&cfg)
+	if err != nil {
+		return "", err
+	}
+	return "[YAML]\n" + string(body), nil
+}
+
 func renderSurge(device string, nodes []Node, transit *TransitPolicy) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# RelayCat Surge profile for %s\n", device)
@@ -539,7 +849,7 @@ func renderSurge(device string, nodes []Node, transit *TransitPolicy) (string, e
 	}
 	for _, n := range nodes {
 		names = append(names, n.Name)
-		line := fmt.Sprintf("%s = ss, %s, %d, encrypt-method=%s, password=\"%s:%s\", udp-relay=true", n.Name, surgeHost(n.Host), n.Port, n.Method, n.ServerPSK, n.UserPSK)
+		line := fmt.Sprintf("%s = ss, %s, %d, encrypt-method=%s, password=\"%s\", udp-relay=true", n.Name, surgeHost(n.Host), n.Port, n.Method, nodePassword(n))
 		if landing[n.Name] {
 			line += ", underlying-proxy=" + transit.Name
 		}
@@ -595,7 +905,7 @@ func renderURIs(nodes []Node, shadowrocket bool) (string, []string) {
 	var b strings.Builder
 	for _, n := range nodes {
 		hostPort := net.JoinHostPort(n.Host, strconv.Itoa(n.Port))
-		composite := n.ServerPSK + ":" + n.UserPSK
+		composite := nodePassword(n)
 		tag := percentEncode(n.Name)
 		if shadowrocket {
 			userinfo := base64RawURL([]byte(n.Method + ":" + composite))
@@ -652,23 +962,19 @@ func ParseSSURI(uri string) (ParsedURI, error) {
 		return out, errors.New("invalid port")
 	}
 	out.Host, out.Port = host, port
-	if strings.HasPrefix(userinfo, "2022-") {
-		method, pwd, ok := strings.Cut(userinfo, ":")
-		if !ok {
-			return out, errors.New("missing password")
+	// SIP002 plaintext userinfo: percent-encoded method:password. SS2022
+	// methods require either a composite serverPSK:userPSK or a single key.
+	plain, plainErr := url.PathUnescape(userinfo)
+	if plainErr == nil && strings.Contains(plain, ":") {
+		method, pwd, _ := strings.Cut(plain, ":")
+		if strings.HasPrefix(method, "2022-") {
+			if _, _, err := ss2022.ParseCompositePassword(method, pwd); err != nil && ss2022.ValidateKey(method, pwd) != nil {
+				return out, fmt.Errorf("invalid SS2022 credentials in URI: %w", err)
+			}
+		} else if method == "" || pwd == "" {
+			return out, errors.New("missing method or password")
 		}
-		decodedMethod, err := url.PathUnescape(method)
-		if err != nil {
-			return out, err
-		}
-		decodedPwd, err := url.PathUnescape(pwd)
-		if err != nil {
-			return out, err
-		}
-		if _, _, err := ss2022.ParseCompositePassword(decodedMethod, decodedPwd); err != nil {
-			return out, fmt.Errorf("invalid SS2022 credentials in URI: %w", err)
-		}
-		out.Method, out.Password, out.Encoding = decodedMethod, decodedPwd, "sip022"
+		out.Method, out.Password, out.Encoding = method, pwd, "sip022"
 		return out, nil
 	}
 	// Shadowrocket-compatible base64url userinfo.
@@ -680,8 +986,12 @@ func ParseSSURI(uri string) (ParsedURI, error) {
 	if !ok {
 		return out, errors.New("decoded userinfo missing method separator")
 	}
-	if _, _, err := ss2022.ParseCompositePassword(method, pwd); err != nil {
-		return out, fmt.Errorf("invalid SS2022 credentials in URI: %w", err)
+	if strings.HasPrefix(method, "2022-") {
+		if _, _, err := ss2022.ParseCompositePassword(method, pwd); err != nil && ss2022.ValidateKey(method, pwd) != nil {
+			return out, fmt.Errorf("invalid SS2022 credentials in URI: %w", err)
+		}
+	} else if method == "" || pwd == "" {
+		return out, errors.New("missing method or password")
 	}
 	out.Method, out.Password, out.Encoding = method, pwd, "shadowrocket-base64"
 	return out, nil

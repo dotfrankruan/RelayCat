@@ -64,9 +64,10 @@ Usage:
   relaycat backup  [--data-dir DIR] [--out FILE] [--force]
   relaycat restore [--data-dir DIR] --in FILE [--force]
   relaycat export  [--data-dir DIR] --device NAME_OR_ID [--format mihomo|surge|sip002|shadowrocket]
-                   [--servers ID,ID] [--transit-name NAME]
-                   [--transit-mode include_all|selected] [--transit-landing ID,ID]
-                   [--transit-entry ID,ID | --entry landing=entry] --out FILE [--force]
+                   [--servers ID,ID] [--existing ID_OR_NAME,...] [--out FILE] [--force]
+                   [--transit-name NAME] [--transit-mode include_all|selected]
+                   [--transit-landing ID,ID] [--transit-entry ID,ID | --entry landing=entry]
+                   [--output-override] [--override-group Proxies]
 
 Run "relaycat <command> -h" for command flags.
 `)

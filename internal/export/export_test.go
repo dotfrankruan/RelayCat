@@ -1,7 +1,9 @@
 package export
 
 import (
+	"context"
 	"encoding/base64"
+	"net"
 	"regexp"
 	"strings"
 	"testing"
@@ -44,6 +46,7 @@ type parsedMihomo struct {
 		Port        int    `yaml:"port"`
 		Cipher      string `yaml:"cipher"`
 		Password    string `yaml:"password"`
+		IPVersion   string `yaml:"ip-version"`
 		UDP         bool   `yaml:"udp"`
 		DialerProxy string `yaml:"dialer-proxy"`
 	} `yaml:"proxies"`
@@ -111,7 +114,7 @@ func TestMihomoYAMLExportIncludesFakeIPFilterAndDNS(t *testing.T) {
 		}
 	}
 	p0, p1 := parsed.Proxies[0], parsed.Proxies[1]
-	if p0.Name != "Tokyo Exit" || p0.Type != "ss" || p0.Server != "203.0.113.10" || p0.Port != 18443 || p0.Cipher != ss2022.MethodAES128 || !p0.UDP {
+	if p0.Name != "Tokyo Exit" || p0.Type != "ss" || p0.Server != "203.0.113.10" || p0.Port != 18443 || p0.Cipher != ss2022.MethodAES128 || !p0.UDP || p0.IPVersion != "dual" {
 		t.Fatalf("proxy 0 = %+v", p0)
 	}
 	if p0.Password != nodes[0].ServerPSK+":"+nodes[0].UserPSK {
@@ -470,6 +473,260 @@ func TestExportValidationErrors(t *testing.T) {
 		if _, err := Generate(Options{DeviceName: "d", Format: FormatMihomo, Nodes: nodes, Transit: tp}); err == nil {
 			t.Fatalf("invalid transit policy %q accepted", name)
 		}
+	}
+}
+
+func TestDetectIPVersionClassification(t *testing.T) {
+	ctx := context.Background()
+	v4 := net.ParseIP("203.0.113.10")
+	v6 := net.ParseIP("2001:db8::10")
+	cases := []struct {
+		name string
+		host string
+		ips  []net.IP
+		err  error
+		want string
+	}{
+		{"ipv4 literal", "203.0.113.10", nil, nil, IPVersionIPv4},
+		{"ipv6 literal", "2001:db8::10", nil, nil, IPVersionIPv6},
+		{"bracketed ipv6", "[2001:db8::10]", nil, nil, IPVersionIPv6},
+		{"dual records", "dual.example.test", []net.IP{v4, v6}, nil, IPVersionDual},
+		{"only v4", "v4.example.test", []net.IP{v4}, nil, IPVersionIPv4},
+		{"only v6", "v6.example.test", []net.IP{v6}, nil, IPVersionIPv6},
+		{"resolve fails", "missing.example.test", nil, context.DeadlineExceeded, IPVersionDual},
+		{"empty answer", "empty.example.test", nil, nil, IPVersionDual},
+		{"fake-ip v4 only", "fake4.example.test", []net.IP{net.ParseIP("198.18.0.42")}, nil, IPVersionDual},
+		{"fake-ip v6", "fake6.example.test", []net.IP{net.ParseIP("fdfe:dcba:9876::1")}, nil, IPVersionDual},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DetectIPVersionWith(ctx, tc.host, func(context.Context, string) ([]net.IP, error) {
+				return tc.ips, tc.err
+			})
+			if got != tc.want {
+				t.Fatalf("DetectIPVersionWith(%q) = %q, want %q", tc.host, got, tc.want)
+			}
+		})
+	}
+	// IPv4-mapped IPv6 addresses are IPv4-capable, not dual-stack.
+	if got := DetectIPVersionWith(ctx, "mapped.example.test", func(context.Context, string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("::ffff:203.0.113.10")}, nil
+	}); got != IPVersionIPv4 {
+		t.Fatalf("mapped IPv4 classification = %q", got)
+	}
+}
+
+func TestExistingNodePasswordsAndIPVersionInOutputs(t *testing.T) {
+	nodes := testNodes(t)
+	nodes[0].IPVersion = IPVersionIPv4
+	nodes[1].IPVersion = IPVersionIPv6
+	existing := Node{Name: "Legacy Node", ServerName: "Legacy Node", Host: "legacy.example.test", Port: 8388, Method: "aes-256-gcm", Password: "legacy-pass_123", IPVersion: IPVersionDual}
+	all := append(nodes, existing)
+	res, err := Generate(Options{DeviceName: "MacBook", Format: FormatMihomo, Nodes: all})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed := parseMihomo(t, res.Content)
+	if len(parsed.Proxies) != 3 || parsed.Proxies[0].IPVersion != "ipv4" || parsed.Proxies[1].IPVersion != "ipv6" || parsed.Proxies[2].IPVersion != "dual" {
+		t.Fatalf("ip-version mismatch: %+v", parsed.Proxies)
+	}
+	if parsed.Proxies[2].Password != "legacy-pass_123" || parsed.Proxies[2].Cipher != "aes-256-gcm" || parsed.Proxies[2].Server != "legacy.example.test" {
+		t.Fatalf("existing node proxy = %+v", parsed.Proxies[2])
+	}
+	if !containsString(parsed.DNS.FakeIPFilter, "legacy.example.test") {
+		t.Fatalf("existing node domain missing from fake-ip-filter: %v", parsed.DNS.FakeIPFilter)
+	}
+	surge, err := Generate(Options{Format: FormatSurge, Nodes: all})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(surge.Content, "Legacy Node = ss, legacy.example.test, 8388, encrypt-method=aes-256-gcm, password=\"legacy-pass_123\", udp-relay=true") {
+		t.Fatalf("surge existing node output wrong:\n%s", surge.Content)
+	}
+	sip, err := Generate(Options{Format: FormatSIP002, Nodes: []Node{existing}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedSIP, err := ParseSSURI(strings.TrimSpace(sip.Content))
+	if err != nil || parsedSIP.Method != "aes-256-gcm" || parsedSIP.Password != "legacy-pass_123" || parsedSIP.Encoding != "sip022" {
+		t.Fatalf("classic SIP002 parse = %+v, %v", parsedSIP, err)
+	}
+	sr, err := Generate(Options{Format: FormatShadowrocket, Nodes: []Node{existing}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedSR, err := ParseSSURI(strings.TrimSpace(sr.Content))
+	if err != nil || parsedSR.Method != "aes-256-gcm" || parsedSR.Password != "legacy-pass_123" || parsedSR.Encoding != "shadowrocket-base64" {
+		t.Fatalf("classic Shadowrocket parse = %+v, %v", parsedSR, err)
+	}
+
+	// Single-user SS2022 password (one key rather than composite) is accepted
+	// for existing nodes and URIs.
+	key, _ := ss2022.GenerateKey(ss2022.MethodAES128)
+	single := Node{Name: "Single 2022", Host: "single.example.test", Port: 8388, Method: ss2022.MethodAES128, Password: key}
+	if _, err := Generate(Options{Format: FormatMihomo, Nodes: []Node{single}}); err != nil {
+		t.Fatalf("single-key SS2022 node rejected: %v", err)
+	}
+	singleRes, _ := Generate(Options{Format: FormatSIP002, Nodes: []Node{single}})
+	if parsed, err := ParseSSURI(strings.TrimSpace(singleRes.Content)); err != nil || parsed.Password != key {
+		t.Fatalf("single-key SS2022 URI parse = %+v, %v", parsed, err)
+	}
+
+	// Validation errors for existing nodes.
+	badNodes := map[string]Node{
+		"ambiguous password": {Name: "Bad", Host: "bad.example.test", Port: 1, Method: "aes-256-gcm", Password: "abc", ServerPSK: "x", UserPSK: "y"},
+		"bad method":         {Name: "Bad", Host: "bad.example.test", Port: 1, Method: "bad method", Password: "abc"},
+		"password comma":     {Name: "Bad", Host: "bad.example.test", Port: 1, Method: "aes-256-gcm", Password: "a,b"},
+		"password quote":     {Name: "Bad", Host: "bad.example.test", Port: 1, Method: "aes-256-gcm", Password: "a\"b"},
+		"bad ss2022 key":     {Name: "Bad", Host: "bad.example.test", Port: 1, Method: ss2022.MethodAES128, Password: "short"},
+		"bad ip-version":     {Name: "Bad", Host: "bad.example.test", Port: 1, Method: "aes-256-gcm", Password: "abc", IPVersion: "ipv5"},
+	}
+	for name, n := range badNodes {
+		if _, err := Generate(Options{Format: FormatMihomo, Nodes: []Node{n}}); err == nil {
+			t.Fatalf("invalid node %q accepted", name)
+		}
+	}
+	if err := ValidateExistingNodeInput("Good", "good.example.test", "aes-256-gcm", "pass_123", 8388); err != nil {
+		t.Fatalf("valid existing node input rejected: %v", err)
+	}
+	for _, bad := range []struct {
+		name, host, method, password string
+		port                         int
+	}{
+		{"Bad, Name", "good.example.test", "aes-256-gcm", "pass_123", 8388},
+		{"DIRECT", "good.example.test", "aes-256-gcm", "pass_123", 8388},
+		{"Good", "bad host", "aes-256-gcm", "pass_123", 8388},
+		{"Good", "good.example.test", "aes-256-gcm", "pass_123", 0},
+		{"Good", "good.example.test", "bad method", "pass_123", 8388},
+		{"Good", "good.example.test", "aes-256-gcm", "bad,pass", 8388},
+	} {
+		if err := ValidateExistingNodeInput(bad.name, bad.host, bad.method, bad.password, bad.port); err == nil {
+			t.Fatalf("invalid existing input accepted: %+v", bad)
+		}
+	}
+}
+
+type parsedOverride struct {
+	ProxiesPlus []struct {
+		Name        string `yaml:"name"`
+		Type        string `yaml:"type"`
+		Server      string `yaml:"server"`
+		Port        int    `yaml:"port"`
+		Cipher      string `yaml:"cipher"`
+		Password    string `yaml:"password"`
+		IPVersion   string `yaml:"ip-version"`
+		UDP         bool   `yaml:"udp"`
+		DialerProxy string `yaml:"dialer-proxy"`
+	} `yaml:"proxies+"`
+	GroupsPlus []struct {
+		Name          string   `yaml:"name"`
+		Type          string   `yaml:"type"`
+		IncludeAll    bool     `yaml:"include-all"`
+		ExcludeFilter string   `yaml:"exclude-filter"`
+		Proxies       []string `yaml:"proxies"`
+	} `yaml:"proxy-groups+"`
+	GroupsStar struct {
+		Where struct {
+			Name string `yaml:"name"`
+		} `yaml:"where"`
+		Set struct {
+			PlusProxies []string `yaml:"+proxies"`
+		} `yaml:"set"`
+	} `yaml:"proxy-groups*"`
+	DNS struct {
+		FakeIPFilterPlus []string `yaml:"fake-ip-filter+"`
+	} `yaml:"dns"`
+}
+
+func parseOverride(t *testing.T, content string) parsedOverride {
+	t.Helper()
+	const prefix = "[YAML]\n"
+	if !strings.HasPrefix(content, prefix) {
+		t.Fatalf("override output must start with [YAML]: %q", content[:min(len(content), 40)])
+	}
+	var out parsedOverride
+	if err := yaml.Unmarshal([]byte(strings.TrimPrefix(content, prefix)), &out); err != nil {
+		t.Fatalf("override YAML invalid: %v\n%s", err, content)
+	}
+	return out
+}
+
+func TestMihomoOverridePatchExport(t *testing.T) {
+	nodes := testNodes(t)
+	existing := Node{Name: "Legacy Node", Host: "legacy.example.test", Port: 8388, Method: "aes-256-gcm", Password: "legacy-pass_123", IPVersion: "ipv4"}
+	all := append(nodes, existing)
+	res, err := Generate(Options{DeviceName: "TR3000", Format: FormatMihomo, Nodes: all, OutputOverride: true, OverrideGroup: "My Proxies", Now: time.Unix(1_760_000_000, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(res.Filename, "relaycat-tr3000-mihomo-") || !strings.HasSuffix(res.Filename, ".yaml") {
+		t.Fatalf("override filename = %q", res.Filename)
+	}
+	override := parseOverride(t, res.Content)
+	if len(override.ProxiesPlus) != 3 || len(override.GroupsPlus) != 3 || override.GroupsStar.Where.Name != "My Proxies" || len(override.GroupsStar.Set.PlusProxies) != 3 {
+		t.Fatalf("override patch structure wrong: %+v", override)
+	}
+	groups := map[string]bool{}
+	for _, g := range override.GroupsPlus {
+		if g.Name == "" || g.Type != "select" || !g.IncludeAll || g.ExcludeFilter == "" || strings.Join(g.Proxies, ",") != "DIRECT" {
+			t.Fatalf("override group = %+v", g)
+		}
+		if groups[g.Name] {
+			t.Fatalf("duplicate override group %q", g.Name)
+		}
+		groups[g.Name] = true
+	}
+	for _, p := range override.ProxiesPlus {
+		if p.Name == "" || p.Type != "ss" || p.IPVersion == "" || !p.UDP || p.DialerProxy == "" || !groups[p.DialerProxy] {
+			t.Fatalf("override proxy = %+v", p)
+		}
+		if !containsString(override.GroupsStar.Set.PlusProxies, p.Name) {
+			t.Fatalf("proxy %q missing from proxy-groups* +proxies: %v", p.Name, override.GroupsStar.Set.PlusProxies)
+		}
+	}
+	if override.ProxiesPlus[1].Password != nodes[1].ServerPSK+":"+nodes[1].UserPSK || override.ProxiesPlus[2].Password != "legacy-pass_123" || override.ProxiesPlus[2].IPVersion != "ipv4" {
+		t.Fatalf("override proxy fields wrong: %+v", override.ProxiesPlus)
+	}
+	for _, want := range []string{"proxy.example.test", "legacy.example.test"} {
+		if !containsString(override.DNS.FakeIPFilterPlus, want) {
+			t.Fatalf("override fake-ip-filter+ missing %q: %v", want, override.DNS.FakeIPFilterPlus)
+		}
+	}
+	if containsString(override.DNS.FakeIPFilterPlus, "203.0.113.10") {
+		t.Fatalf("override fake-ip-filter+ contains IP literal: %v", override.DNS.FakeIPFilterPlus)
+	}
+	// Each group excludes its own node name exactly.
+	for i, p := range override.ProxiesPlus {
+		re, err := regexp.Compile(override.GroupsPlus[i].ExcludeFilter)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !re.MatchString(p.Name) || re.MatchString(p.Name+" 2") {
+			t.Fatalf("override group %d exclude-filter %q does not match %q exactly", i, override.GroupsPlus[i].ExcludeFilter, p.Name)
+		}
+	}
+
+	// Default target group is Proxies.
+	def, err := Generate(Options{Format: FormatMihomo, Nodes: nodes, OutputOverride: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := parseOverride(t, def.Content); got.GroupsStar.Where.Name != "Proxies" {
+		t.Fatalf("default override target = %q", got.GroupsStar.Where.Name)
+	}
+	// Transit policy warning when override is requested alongside Transit.
+	warned, err := Generate(Options{Format: FormatMihomo, Nodes: nodes, OutputOverride: true, Transit: &TransitPolicy{LandingNames: []string{"Osaka Exit"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warned.Warnings) == 0 || !strings.Contains(strings.Join(warned.Warnings, " "), "忽略") {
+		t.Fatalf("override+transit warning missing: %v", warned.Warnings)
+	}
+	if _, err := Generate(Options{Format: FormatSurge, Nodes: nodes, OutputOverride: true}); err == nil {
+		t.Fatal("override with Surge accepted")
+	}
+	if _, err := Generate(Options{Format: FormatMihomo, Nodes: nodes, OutputOverride: true, OverrideGroup: "Bad\nGroup"}); err == nil {
+		t.Fatal("override with multiline group name accepted")
 	}
 }
 
