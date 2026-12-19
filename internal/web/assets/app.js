@@ -1116,7 +1116,8 @@
       ),
       h("div", { class: "row between wrap" },
         h("div", { class: "row wrap" }, installAction(s),
-          s.status === "ready" ? button("重新部署", "sm", () => confirmApplyServer(s), { icon: "refreshKey", iconSize: 14 }) : null),
+          s.status === "ready" ? button("重新部署", "sm", () => confirmApplyServer(s), { icon: "refreshKey", iconSize: 14 }) : null,
+          button("重命名", "sm", () => openRenameServerDialog(s), { icon: "edit", iconSize: 14 })),
         linkButton("详情", "#/servers/" + encodeURIComponent(s.id), "sm ghost", { icon: "chevron" }))));
     content.replaceChildren(h("div", { class: "card" }, h("div", { class: "card-body" }, head)), h("div", { class: "server-grid" }, cards));
   }
@@ -1138,6 +1139,33 @@
       onConfirm: async () => { const res = await api("POST", "/api/servers/" + encodeURIComponent(s.id) + "/apply", {}); if (res.task) trackTask(res.task); return res; },
       onSuccess: () => toast("部署任务已排队", "info"),
     });
+  }
+
+  function openRenameServerDialog(s) {
+    const errBox = errorBox();
+    const name = h("input", { class: "input", type: "text", value: s.name, maxlength: "64", placeholder: "例如 🇨🇦 Tokyo Exit", autocomplete: "off" });
+    const saveBtn = button("保存名称", "primary", async () => {
+      hideError(errBox);
+      const next = name.value.trim();
+      if (!next) { showError(errBox, "请输入服务器名称。"); return; }
+      setBusy(saveBtn, true, "正在保存…");
+      try {
+        await api("PATCH", "/api/servers/" + encodeURIComponent(s.id), { name: next });
+        modal.close();
+        toast("服务器名称已更新");
+        loadRouteFromHash(true);
+      } catch (e) { setBusy(saveBtn, false); handleActionError(e, errBox); }
+    });
+    const modal = openModal({
+      title: "重命名服务器", subtitle: "仅修改 RelayCat 中的显示名称与导出节点名，不改服务器地址、端口或远程配置",
+      body: [h("div", { class: "stack" },
+        h("div", { class: "kv-table" }, kv("当前名称", s.name), kv("地址", s.host + ":" + s.port)),
+        h("div", { class: "field" }, h("label", null, "新的服务器名称（支持中文、国旗 emoji 等 Unicode 字符）"), name),
+        h("div", { class: "hint" }, "名称长度 1..64 个字符；导出时过长的名称会按策略名规则截断/清理。重命名不会修改正在运行的 sing-box 配置。"),
+        errBox)],
+      footer: [button("取消", "", () => modal.close()), saveBtn],
+    });
+    setTimeout(() => { name.focus(); name.select(); }, 30);
   }
 
   async function loadServerDetail(seq, id) {
@@ -1181,6 +1209,7 @@
       installed ? serviceBtn("start", "启动服务", false) : null,
       installed ? serviceBtn("restart", "重启服务", true) : null,
       installed ? serviceBtn("stop", "停止服务", true) : null,
+      button("重命名", "sm", () => openRenameServerDialog(s), { icon: "edit", iconSize: 14 }),
       rotateBtn, refreshBtn);
     const facts = h("div", { class: "meta-grid" },
       h("div", { class: "meta-cell" }, h("div", { class: "meta-label" }, "IP / Hostname"), h("div", { class: "meta-value mono" }, s.host + ":" + s.port)),

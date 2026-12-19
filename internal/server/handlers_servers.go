@@ -357,6 +357,39 @@ func (s *Server) handleListServers(w http.ResponseWriter, r *http.Request, _ *au
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
 }
 
+func (s *Server) handleRenameServer(w http.ResponseWriter, r *http.Request, _ *auth.Session, _ string) {
+	srv, ok := s.loadServerOr404(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := decodeJSONBody(w, r, &req, maxSmallBody); err != nil {
+		s.failDecode(w, err)
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if !validDisplayName(req.Name) {
+		writeErr(w, http.StatusBadRequest, "invalid_name", "服务器名称必须为 1..64 个字符且不能包含控制字符")
+		return
+	}
+	if req.Name == srv.Name {
+		writeJSON(w, http.StatusOK, map[string]any{"server": srv.Redacted()})
+		return
+	}
+	oldName := srv.Name
+	srv.Name = req.Name
+	if err := s.Store.SaveServer(r.Context(), srv); err != nil {
+		writeErr(w, http.StatusInternalServerError, "save_failed", "无法保存服务器名称")
+		return
+	}
+	s.Audit.Log(r.Context(), "server.renamed", "server", srv.ID, "success", map[string]any{
+		"old_name": oldName, "new_name": srv.Name,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"server": srv.Redacted()})
+}
+
 func (s *Server) handleGetServer(w http.ResponseWriter, r *http.Request, _ *auth.Session, _ string) {
 	id := r.PathValue("id")
 	srv, err := s.Store.GetServer(r.Context(), id)

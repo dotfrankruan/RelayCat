@@ -167,6 +167,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/servers/register", s.protected(s.handleRegisterServer))
 	mux.HandleFunc("GET /api/servers", s.protected(s.handleListServers))
 	mux.HandleFunc("GET /api/servers/{id}", s.protected(s.handleGetServer))
+	mux.HandleFunc("PATCH /api/servers/{id}", s.protected(s.handleRenameServer))
 	mux.HandleFunc("POST /api/servers/{id}/install", s.protected(s.handleInstallServer))
 	mux.HandleFunc("POST /api/servers/{id}/apply", s.protected(s.handleApplyServer))
 	mux.HandleFunc("POST /api/servers/{id}/refresh", s.protected(s.handleRefreshServer))

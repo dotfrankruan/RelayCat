@@ -1380,6 +1380,73 @@ func TestBatchExportCombinedSingleFile(t *testing.T) {
 	}
 }
 
+func TestRenameServerEndpointAndUnicodeExport(t *testing.T) {
+	e := newTestEnv(t)
+	e.setup(testVaultPassword)
+	ctx := context.Background()
+	fx := seedExportFixtures(t, e)
+
+	newName := "🇨🇦 Tokyo Exit 东京"
+	rec := e.do(e.client, http.MethodPatch, "/api/servers/"+fx.srvID, map[string]any{"name": newName}, reqOpts{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rename server status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	out := decodeMap(t, rec)
+	if out["server"].(map[string]any)["name"] != newName {
+		t.Fatalf("renamed server response = %+v", out)
+	}
+	rec = e.do(e.client, http.MethodGet, "/api/servers/"+fx.srvID, nil, reqOpts{})
+	if rec.Code != http.StatusOK || decodeMap(t, rec)["server"].(map[string]any)["name"] != newName {
+		t.Fatalf("get renamed server status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Credentials views resolve the updated server name.
+	rec = e.do(e.client, http.MethodGet, "/api/credentials", nil, reqOpts{})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), newName) {
+		t.Fatalf("credentials after rename status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Exported YAML keeps the flag/emoji as literal UTF-8, not \U escapes.
+	rec = e.do(e.client, http.MethodPost, "/api/exports", map[string]any{
+		"device_id": fx.devID, "format": "mihomo", "server_ids": []string{fx.srvID},
+		"entry_policy": map[string]any{"enabled": false}, "confirm": "EXPORT",
+	}, reqOpts{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("export after rename status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	content := decodeMap(t, rec)["content"].(string)
+	if !strings.Contains(content, newName) || strings.Contains(content, `\U0001F1E8`) {
+		t.Fatalf("renamed server export escaped unicode:\n%s", content)
+	}
+	cfg := parseMihomoExport(t, content)
+	if len(cfg.Proxies) != 1 || cfg.Proxies[0].Name != newName {
+		t.Fatalf("renamed server export proxies = %+v", cfg.Proxies)
+	}
+	// Missing/unchanged/invalid cases.
+	rec = e.do(e.client, http.MethodPatch, "/api/servers/"+fx.srvID, map[string]any{"name": newName}, reqOpts{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-name rename status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for _, bad := range []string{"", "   ", strings.Repeat("x", 65), "bad\nname", "bad\tname"} {
+		rec = e.do(e.client, http.MethodPatch, "/api/servers/"+fx.srvID, map[string]any{"name": bad}, reqOpts{})
+		if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_name" {
+			t.Fatalf("invalid server name %q status=%d body=%s", bad, rec.Code, rec.Body.String())
+		}
+	}
+	rec = e.do(e.client, http.MethodPatch, "/api/servers/"+strings.Repeat("0", 32), map[string]any{"name": "Missing"}, reqOpts{})
+	if rec.Code != http.StatusNotFound || errCode(decodeMap(t, rec)) != "server_not_found" {
+		t.Fatalf("rename missing server status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rows, _ := e.audit.List(ctx, 100, 0)
+	auditJSON, _ := json.Marshal(rows)
+	if !strings.Contains(string(auditJSON), "server.renamed") || !strings.Contains(string(auditJSON), newName) {
+		t.Fatal("server rename not audited")
+	}
+	for _, secret := range fx.allSecrets() {
+		if strings.Contains(string(auditJSON), secret) {
+			t.Fatal("audit log leaked secrets after rename")
+		}
+	}
+}
+
 func TestChangePasswordAndSlotAPIs(t *testing.T) {
 	e := newTestEnv(t)
 	e.setup(testVaultPassword)
