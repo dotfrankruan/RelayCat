@@ -897,7 +897,7 @@
           h("div", { class: "field" }, h("label", null, "再次粘贴指纹以确认"), fpInput))),
         h("div", { class: "banner warn" }, h("span", { class: "banner-icon" }, icon("alert", 16)),
           h("div", null, h("div", { class: "banner-title" }, "首次引导需要 sudo 权限（明确确认）"),
-            h("div", null, "引导会使用 " + p.username + " 的 sudo 权限创建受限的 relaycat 系统账户、安装管理公钥（authorized_keys 使用 restrict + forced command）、安装 root 持有的受限 helper、写入专属 sudoers drop-in 与 relaycat-sing-box.service。不会修改 sshd 配置、SSH 端口、防火墙或现有管理员账户的登录权限。"),
+            h("div", null, "引导会使用 " + p.username + " 的 sudo 权限创建受限的 relaycat 系统账户、安装管理公钥（authorized_keys 使用 restrict + forced command）、安装 root 持有的受限 helper、写入专属 sudoers drop-in 与 relaycat-sing-box.service。引导阶段不会修改 sshd 配置、SSH 端口、防火墙或现有管理员账户的登录权限；后续部署配置时若检测到已启用的 UFW，会自动放行代理端口 TCP/UDP，不会启用或重置 UFW。"),
             h("label", { class: "check mt-1" }, checkSudo, h("span", null, "我确认允许使用 sudo 完成上述 RelayCat 首次引导")))),
         h("div", { class: "card" }, h("div", { class: "card-body stack" },
           h("div", { class: "strong" }, "代理服务参数"),

@@ -91,6 +91,7 @@ func (f *fakeRemote) Call(ctx context.Context, srv *model.Server, op string, par
 		return json.Marshal(protocol.ApplyResult{
 			Status: "deployed", VersionID: p.VersionID, BackupID: fmt.Sprintf("%016x", f.applyN),
 			ServiceStatus: "active", ListenerVerified: true, ProxyVerified: hasUsers, TCPVerified: hasUsers, UDPVerified: hasUsers,
+			FirewallStatus: "ufw-allowed", FirewallNote: "已确保 ufw 放行代理端口",
 		})
 	case protocol.OpServiceStart, protocol.OpServiceRestart:
 		call.OK = true
@@ -552,6 +553,9 @@ func TestInstallAndServiceActionsWithFakeRemote(t *testing.T) {
 	}
 	if res["version"] != singbox.PinnedVersion {
 		t.Fatalf("install result = %+v", res)
+	}
+	if res["firewall_status"] != "ufw-allowed" || !strings.Contains(fmt.Sprint(res["firewall_note"]), "ufw") {
+		t.Fatalf("install result missing firewall metadata: %+v", res)
 	}
 	got, _ := e.store.GetServer(e.ctx, srv.ID)
 	if got.Status != model.ServerStatusReady || got.SingBoxVersion != singbox.PinnedVersion || got.ConfigVersion != 1 || got.ServiceStatus != "active" {

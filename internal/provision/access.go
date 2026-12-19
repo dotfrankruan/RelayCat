@@ -103,6 +103,7 @@ func (s *Service) GrantAccess(ctx context.Context, deviceID, serverID string, pr
 	return map[string]any{
 		"credential_id": cred.ID, "user_name": cred.UserName, "server_id": srv.ID, "device_id": device.ID,
 		"config_version": version, "backup_id": dep.Result.BackupID, "proxy_verified": dep.Result.ProxyVerified,
+		"firewall_status": dep.Result.FirewallStatus, "firewall_note": dep.Result.FirewallNote,
 	}, nil
 }
 

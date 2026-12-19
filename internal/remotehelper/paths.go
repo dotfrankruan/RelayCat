@@ -59,6 +59,7 @@ type VerifyFunc func(ctx context.Context, cfg *singbox.ServerConfig, host string
 // Runtime groups injectable side effects for tests.
 type Runtime struct {
 	Run        func(ctx context.Context, name string, args ...string) ([]byte, error)
+	LookPath   func(file string) (string, error)
 	HTTPClient *http.Client
 	Verify     VerifyFunc
 	Now        func() time.Time
@@ -72,6 +73,9 @@ func defaultRun(ctx context.Context, name string, args ...string) ([]byte, error
 func normalizeRuntime(rt Runtime) Runtime {
 	if rt.Run == nil {
 		rt.Run = defaultRun
+	}
+	if rt.LookPath == nil {
+		rt.LookPath = defaultLookPath
 	}
 	if rt.HTTPClient == nil {
 		rt.HTTPClient = &http.Client{Timeout: 3 * time.Minute}

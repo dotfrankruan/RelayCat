@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -60,10 +61,15 @@ func base64Std(b []byte) string {
 }
 
 type fakeHost struct {
-	mu       sync.Mutex
-	active   bool
-	listener net.Listener
-	svc      string
+	mu           sync.Mutex
+	active       bool
+	listener     net.Listener
+	svc          string
+	ufwActive    bool
+	ufwRules     map[string]bool
+	ufwAllowLog  []string
+	ufwStatusErr error
+	ufwAllowErr  error
 }
 
 func (f *fakeHost) stopListener() {
@@ -83,6 +89,30 @@ func (f *fakeHost) run(paths Paths, failPort, verifyFailPort int) func(ctx conte
 	return func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if name == "ufw" {
+			switch {
+			case len(args) == 1 && args[0] == "status":
+				if f.ufwStatusErr != nil {
+					return []byte("ERROR: problem running ufw"), f.ufwStatusErr
+				}
+				if f.ufwActive {
+					return []byte("Status: active\nTo Action From\n-- ------ ----\n22/tcp ALLOW Anywhere\n"), nil
+				}
+				return []byte("Status: inactive\n"), nil
+			case len(args) == 2 && args[0] == "allow":
+				f.ufwAllowLog = append(f.ufwAllowLog, args[1])
+				if f.ufwAllowErr != nil {
+					return []byte("ERROR: problem running ufw"), f.ufwAllowErr
+				}
+				if f.ufwRules == nil {
+					f.ufwRules = map[string]bool{}
+				}
+				f.ufwRules[args[1]] = true
+				return []byte("Rule added\n"), nil
+			default:
+				return nil, errors.New("unexpected ufw command: " + strings.Join(args, " "))
+			}
+		}
 		if name == paths.SingBoxBin {
 			if len(args) > 0 && args[0] == "version" {
 				return []byte("sing-box version 1.14.9\n\nEnvironment: go1.26 linux/amd64\n"), nil
@@ -199,6 +229,9 @@ func newTestHelper(t *testing.T) (*Server, Paths, *fakeHost, string, string) {
 	var s *Server
 	rt := Runtime{
 		Run: fh.run(paths, failPort, verifyFailPort),
+		LookPath: func(string) (string, error) {
+			return "", errors.New("not found")
+		},
 		Verify: func(ctx context.Context, cfg *singbox.ServerConfig, host string) (VerifyOutcome, error) {
 			port := cfg.Inbounds[0].ListenPort
 			if port == verifyFailPort {
@@ -538,6 +571,143 @@ func TestInstallVerifiesChecksumAndIdempotentPath(t *testing.T) {
 	_ = json.Unmarshal(resp.Data, &ir)
 	if !ir.AlreadyInstalled || ir.Version != singbox.PinnedVersion {
 		t.Fatalf("install result = %+v", ir)
+	}
+}
+
+func configureFakeUFW(s *Server, fh *fakeHost, active bool) {
+	fh.mu.Lock()
+	fh.ufwActive = active
+	fh.mu.Unlock()
+	s.Runtime.LookPath = func(file string) (string, error) {
+		if file == "ufw" {
+			return "ufw", nil
+		}
+		return "", errors.New("not found")
+	}
+}
+
+func TestUFWActiveDeployAllowsProxyPortTCPAndUDP(t *testing.T) {
+	s, paths, fh, _, _ := newTestHelper(t)
+	configureFakeUFW(s, fh, true)
+	port, _ := freeTCPPort()
+	cfg := makeConfig(t, port, 1, "duser_aaaaaa")
+	res := decodeApplyResult(t, apply(t, s, cfg, "0000000000000021"))
+	if res.FirewallStatus != FirewallStatusUFWAllowed || !strings.Contains(res.FirewallNote, "ufw") {
+		t.Fatalf("firewall result = %+v", res)
+	}
+	tcpRule := strconv.Itoa(port) + "/tcp"
+	udpRule := strconv.Itoa(port) + "/udp"
+	if !fh.ufwRules[tcpRule] || !fh.ufwRules[udpRule] {
+		t.Fatalf("ufw rules = %v, want %s and %s", fh.ufwRules, tcpRule, udpRule)
+	}
+	if len(fh.ufwAllowLog) != 2 || fh.ufwAllowLog[0] != tcpRule || fh.ufwAllowLog[1] != udpRule {
+		t.Fatalf("ufw allow commands = %v", fh.ufwAllowLog)
+	}
+	// Rule addition is idempotent across redeploys.
+	res2 := decodeApplyResult(t, apply(t, s, cfg, "0000000000000022"))
+	if res2.FirewallStatus != FirewallStatusUFWAllowed || len(fh.ufwAllowLog) != 4 {
+		t.Fatalf("second deploy firewall result = %+v, calls=%v", res2, fh.ufwAllowLog)
+	}
+	cur, err := os.ReadFile(paths.ConfigPath)
+	if err != nil || !bytes.Equal(cur, cfg) {
+		t.Fatal("config not written after UFW handling")
+	}
+}
+
+func TestUFWInactiveAndAbsentAreLeftAlone(t *testing.T) {
+	ctx := context.Background()
+	// Installed but inactive: no allow commands are executed.
+	s, _, fh, _, _ := newTestHelper(t)
+	configureFakeUFW(s, fh, false)
+	port, _ := freeTCPPort()
+	cfg := makeConfig(t, port, 2, "duser_bbbbbb")
+	res := decodeApplyResult(t, apply(t, s, cfg, "0000000000000023"))
+	if res.FirewallStatus != FirewallStatusUFWInactive || len(fh.ufwAllowLog) != 0 || len(fh.ufwRules) != 0 {
+		t.Fatalf("inactive ufw result=%+v rules=%v calls=%v", res, fh.ufwRules, fh.ufwAllowLog)
+	}
+	if !strings.Contains(res.FirewallNote, "未启用") {
+		t.Fatalf("inactive ufw note = %q", res.FirewallNote)
+	}
+	// No ufw binary at all: deploy succeeds with no-ufw status.
+	s2, _, fh2, _, _ := newTestHelper(t)
+	s2.Runtime.LookPath = func(string) (string, error) { return "", errors.New("not found") }
+	port2, _ := freeTCPPort()
+	cfg2 := makeConfig(t, port2, 3, "duser_cccccc")
+	res2 := decodeApplyResult(t, apply(t, s2, cfg2, "0000000000000024"))
+	if res2.FirewallStatus != FirewallStatusNoUFW || len(fh2.ufwAllowLog) != 0 {
+		t.Fatalf("no-ufw result=%+v calls=%v", res2, fh2.ufwAllowLog)
+	}
+	_ = ctx
+}
+
+func TestUFWFailureAbortsDeployBeforeConfigChange(t *testing.T) {
+	ctx := context.Background()
+	// First deploy succeeds with UFW active.
+	s, paths, fh, _, _ := newTestHelper(t)
+	configureFakeUFW(s, fh, true)
+	port1, _ := freeTCPPort()
+	cfg1 := makeConfig(t, port1, 4, "duser_dddddd")
+	decodeApplyResult(t, apply(t, s, cfg1, "0000000000000025"))
+
+	// A second deploy whose UFW allow fails must leave config1 and service intact.
+	fh.mu.Lock()
+	fh.ufwAllowErr = errors.New("exit status 1")
+	fh.mu.Unlock()
+	port2, _ := freeTCPPort()
+	cfg2 := makeConfig(t, port2, 5, "duser_eeeeee")
+	resp := apply(t, s, cfg2, "0000000000000026")
+	if resp.OK || resp.Error == nil || resp.Error.Code != protocol.ErrFirewallFailed || resp.Error.RolledBack {
+		t.Fatalf("ufw allow failure response = %+v", resp.Error)
+	}
+	if !strings.Contains(resp.Error.Message, "防火墙") {
+		t.Fatalf("ufw allow failure message = %q", resp.Error.Message)
+	}
+	cur, _ := os.ReadFile(paths.ConfigPath)
+	if !bytes.Equal(cur, cfg1) {
+		t.Fatal("config changed despite UFW failure")
+	}
+	if !fh.active || fh.listener == nil {
+		t.Fatal("service stopped after pre-deploy UFW failure")
+	}
+	// Initial deploy with UFW status failure also writes nothing.
+	s2, paths2, fh2, _, _ := newTestHelper(t)
+	configureFakeUFW(s2, fh2, true)
+	fh2.ufwStatusErr = errors.New("exit status 1")
+	port3, _ := freeTCPPort()
+	cfg3 := makeConfig(t, port3, 6, "duser_ffffff")
+	resp = apply(t, s2, cfg3, "0000000000000027")
+	if resp.OK || resp.Error == nil || resp.Error.Code != protocol.ErrFirewallFailed {
+		t.Fatalf("ufw status failure response = %+v", resp.Error)
+	}
+	if _, err := os.Stat(paths2.ConfigPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("config written despite UFW status failure")
+	}
+	if fh2.active {
+		t.Fatal("service started despite UFW status failure")
+	}
+	infos, _ := s2.Backups.list()
+	if len(infos) != 0 {
+		t.Fatal("backup created despite UFW status failure")
+	}
+	_ = ctx
+}
+
+func TestParseUFWStatus(t *testing.T) {
+	cases := []struct {
+		out        string
+		active, ok bool
+	}{
+		{"Status: active\nTo Action From\n", true, true},
+		{"status: inactive\n", false, true},
+		{"  Status: ACTIVE  \r\n", true, true},
+		{"", false, false},
+		{"Status: unknown\n", false, false},
+	}
+	for _, tc := range cases {
+		active, ok := parseUFWStatus([]byte(tc.out))
+		if active != tc.active || ok != tc.ok {
+			t.Fatalf("parseUFWStatus(%q) = (%v,%v), want (%v,%v)", tc.out, active, ok, tc.active, tc.ok)
+		}
 	}
 }
 

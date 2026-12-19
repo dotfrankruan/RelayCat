@@ -54,6 +54,7 @@ const (
 	ErrApplyFailedRolledBack     = "apply_failed_rolled_back"
 	ErrApplyFailedNoPrev         = "apply_failed_no_previous"
 	ErrApplyFailedRollbackFailed = "apply_failed_rollback_failed"
+	ErrFirewallFailed            = "firewall_failed"
 	ErrBackupNotFound            = "backup_not_found"
 	ErrInstallFailed             = "install_failed"
 	ErrServiceFailed             = "service_failed"
@@ -291,6 +292,8 @@ type ApplyResult struct {
 	ProxyVerified    bool   `json:"proxy_verified"`
 	TCPVerified      bool   `json:"tcp_verified"`
 	UDPVerified      bool   `json:"udp_verified"`
+	FirewallStatus   string `json:"firewall_status,omitempty"`
+	FirewallNote     string `json:"firewall_note,omitempty"`
 	Note             string `json:"note,omitempty"`
 }
 

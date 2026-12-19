@@ -206,7 +206,18 @@ func (s *Server) deploy(ctx context.Context, versionID string, newBytes []byte, 
 		}
 	}
 
-	// 2. Encrypted backup of the currently running config before touching it.
+	// 2. Make the proxy port reachable when an active UFW is detected. This is
+	// done before touching the running config so a firewall failure leaves the
+	// current deployment untouched.
+	fw, fwErr := s.ensureProxyFirewallRules(ctx, cfg.Inbounds[0].ListenPort)
+	if fwErr != nil {
+		return protocol.ApplyResult{}, &protocol.Error{
+			Code:    protocol.ErrFirewallFailed,
+			Message: "防火墙处理失败，当前配置未被修改：" + fwErr.Error(),
+		}
+	}
+
+	// 3. Encrypted backup of the currently running config before touching it.
 	backupID := ""
 	if prevExists {
 		id, err := s.Backups.save(prev)
@@ -216,7 +227,7 @@ func (s *Server) deploy(ctx context.Context, versionID string, newBytes []byte, 
 		backupID = id
 	}
 
-	// 3. Atomic replacement with minimum necessary permissions.
+	// 4. Atomic replacement with minimum necessary permissions.
 	if err := s.chownConfigFile(candidatePath, 0o640); err != nil {
 		return protocol.ApplyResult{}, &protocol.Error{Code: protocol.ErrInternal, Message: "set config permissions failed: " + err.Error()}
 	}
@@ -225,7 +236,7 @@ func (s *Server) deploy(ctx context.Context, versionID string, newBytes []byte, 
 	}
 	_ = syncDir(s.Paths.ConfigDir)
 
-	// 4. Restart and verify.
+	// 5. Restart and verify.
 	out, verifyErr := s.restartAndVerify(ctx, cfg, cfg.Inbounds[0].ListenPort)
 	if verifyErr == nil {
 		out.Listener = true
@@ -238,12 +249,14 @@ func (s *Server) deploy(ctx context.Context, versionID string, newBytes []byte, 
 			ProxyVerified:    out.Proxy,
 			TCPVerified:      out.TCP,
 			UDPVerified:      out.UDP,
+			FirewallStatus:   fw.Status,
+			FirewallNote:     fw.Note,
 			Note:             out.Note,
 		}, nil
 	}
 	failReason := verifyErr.Error()
 
-	// 5. Roll back automatically.
+	// 6. Roll back automatically.
 	if prevExists {
 		restoreErr := s.restorePrevious(ctx, prev, prevCfg)
 		if restoreErr != nil {
@@ -274,6 +287,9 @@ func (s *Server) deploy(ctx context.Context, versionID string, newBytes []byte, 
 func (s *Server) restorePrevious(ctx context.Context, prev []byte, prevCfg *singbox.ServerConfig) error {
 	if prevCfg == nil {
 		return errors.New("previous config is not valid")
+	}
+	if _, err := s.ensureProxyFirewallRules(ctx, prevCfg.Inbounds[0].ListenPort); err != nil {
+		return fmt.Errorf("restore firewall rules for previous port: %w", err)
 	}
 	if err := s.writeAtomicConfig(prev); err != nil {
 		return fmt.Errorf("rewrite previous config: %w", err)

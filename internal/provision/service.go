@@ -223,6 +223,8 @@ func (s *Service) InstallSingBox(ctx context.Context, serverID string, progress 
 		"config_version":    version,
 		"backup_id":         dep.Result.BackupID,
 		"proxy_verified":    dep.Result.ProxyVerified,
+		"firewall_status":   dep.Result.FirewallStatus,
+		"firewall_note":     dep.Result.FirewallNote,
 	}, nil
 }
 
@@ -261,6 +263,7 @@ func (s *Service) applyCurrentLocked(ctx context.Context, srv *model.Server, not
 	return map[string]any{
 		"config_version": version, "users": len(dep.Users), "backup_id": dep.Result.BackupID,
 		"proxy_verified": dep.Result.ProxyVerified, "tcp_verified": dep.Result.TCPVerified, "udp_verified": dep.Result.UDPVerified,
+		"firewall_status": dep.Result.FirewallStatus, "firewall_note": dep.Result.FirewallNote,
 	}, nil
 }
 
