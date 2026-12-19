@@ -52,3 +52,11 @@
 - **Secure Enclave**：槽位使用真实 Secure Enclave P-256 硬件密钥令牌 + ECDH，并启用 `UserPresence` 访问控制；自动化测试通过关闭交互上下文验证硬件会拒绝静默操作（`User interaction required`）。真实 Touch ID / 系统密码弹窗需要人工在场确认，界面会在解锁时提示「请在 Touch ID 或系统密码提示中确认」。
 - **YubiKey**：Provider 使用 OTP 槽位 2 的 HMAC-SHA1 challenge-response + HKDF；开发环境如无物理 YubiKey，运行时检测会如实显示不可用原因；使用前需用户自行确认槽位 2 已配置为带触摸的 challenge-response，RelayCat 不会修改 YubiKey 配置。
 - **本地 Vault**：验收用数据目录与解锁凭据仅保存在本机，不进入仓库；验收后可按需重新初始化个人 Vault。
+
+## 后续本地自动化验证（未使用真实服务器）
+
+- 2026-12-19：配置导出增强通过本地 Go 单元/集成测试、`go vet` 与前端静态检查，未接触真实服务器或真实密钥：
+  - Mihomo YAML 输出 `dns.fake-ip-filter`，覆盖全部代理服务器域名（去重并跳过 IP 字面量）；
+  - 统一入口策略组（`include_all` / `selected` + `DIRECT`）及 `dialer-proxy` / `underlying-proxy`、名称/范围/环校验；
+  - 单设备与批量 ZIP 导出（多设备 × 多格式、同设备多格式、每设备节点选择、`EXPORT` 二次确认、ZIP 条目 `0600`、逐设备凭据隔离、审计无明文）；
+  - 本文档不包含任何真实服务器标识或明文密钥。

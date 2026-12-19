@@ -155,7 +155,7 @@ make fuzz        # 各 Fuzz 目标各运行 10 秒
 3. 通过独立可信渠道核对 Host Key 指纹，重新粘贴指纹确认，明确勾选允许 sudo 引导；选择服务器名称、SS2022 方法（默认 AES-128-GCM）与代理端口（默认从 `18443` 起选择空闲端口，要求 `≥1024`，不使用 80/443）。提交后生成任务并异步引导。
 4. 引导完成后，在服务器卡片点击「安装 sing-box」，下载/校验/安装固定版本并首次部署。
 5. 在「设备」中添加设备（如 MacBook、iPhone、iPad、OpenWrt Router），再「授权服务器」。每个设备在每个服务器上获得独立的 SIP023 用户名与独立 SS2022 用户 PSK；只有部署并验证成功后才写入 Vault。
-6. 在「配置导出」选择设备、格式、节点与可选入口策略，输入 `EXPORT` 二次确认后导出。页面默认不显示任何明文 PSK 或 SSH 私钥。
+6. 在「配置导出」选择单设备导出或批量导出（多设备 × 多格式，打包为 ZIP），选择节点与可选统一入口策略，输入 `EXPORT` 二次确认后导出。页面默认不显示任何明文 PSK 或 SSH 私钥。
 7. 测试密钥轮换与独立撤销：「代理凭据」页可轮换设备密钥或撤销单条凭据；服务器详情页可轮换服务器密钥（同时轮换全部未撤销用户密钥）或做服务启停；「设备」页可停用/启用/撤销设备。
 
 `serve` 只接受 loopback 监听地址（`127.0.0.1`、`::1`、`localhost`），传入 `0.0.0.0` 或其他地址会被拒绝。
@@ -171,13 +171,16 @@ relaycat doctor  [--data-dir DIR]
 relaycat backup  [--data-dir DIR] [--out FILE] [--force]
 relaycat restore [--data-dir DIR] --in FILE [--force]
 relaycat export  [--data-dir DIR] --device NAME_OR_ID [--format mihomo|surge|sip002|shadowrocket]
-                 [--servers ID,ID] [--entry landing=entry] --out FILE [--force]
+                 [--servers ID,ID] [--out FILE] [--force]
+                 [--transit-name NAME] [--transit-mode include_all|selected]
+                 [--transit-landing ID,ID] [--transit-entry ID,ID | --entry landing=entry]
 ```
 
 - `doctor` 不修改 Vault、不打印秘密；检查数据目录/数据库权限、Schema、SQLite 完整性、Vault 槽位、内嵌产物与运行时硬件解锁能力。
 - `backup` 使用 SQLite `VACUUM INTO` 生成一致快照，输出文件模式固定 `0600`；默认不覆盖已有文件。备份只包含加密记录，不含明文凭据、Vault 密码或 Master Key。
 - `restore` 先只读校验备份（SQLite 完整性、Schema 版本、核心表），默认拒绝覆盖已有数据库；`--force` 会把旧数据库及 `-wal`/`-shm` 保留为 `.pre-restore-<timestamp>` 再原子替换。`serve` 持有数据目录排他锁时 `restore` 会拒绝执行，请先停止服务。
 - `export` 在终端中隐藏读取 Vault 密码，要求输入 `EXPORT` 二次确认，只写文件、不向 stdout 打印明文；目标文件默认 `0600`，默认不覆盖已有文件，拒绝导出停用/撤销设备或未授权服务器。
+- `export` 的 `--transit-name` / `--transit-mode` / `--transit-landing` / `--transit-entry` 生成统一入口策略组；旧的 `--entry landing=entry` 作为 `selected` 模式简写保留（多个落地节点共享同一入口候选集合）；对 SIP002 / Shadowrocket 等不支持链式代理的格式会给出警告并忽略入口策略。
 
 ---
 
@@ -331,15 +334,18 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 
 | 格式 | 内容 | 入口链支持 |
 | --- | --- | --- |
-| **Mihomo YAML** | 完整配置：`mixed-port: 7890`、`allow-lan: false`、`mode: rule`、SS 节点（`udp: true`、`serverPSK:userPSK`）、`dialer-proxy`、`proxy-groups: RelayCat`、`MATCH,RelayCat` | ✅ 为落地节点生成 `dialer-proxy` |
-| **Surge Profile** | `[General]`、`[Proxy]`（`ss, host, port, encrypt-method=…, password="server:user", udp-relay=true`）、`underlying-proxy`、`[Proxy Group]`、`[Rule] FINAL,RelayCat` | ✅ 为落地节点生成 `underlying-proxy` |
+| **Mihomo YAML** | 完整配置：`mixed-port: 7890`、`allow-lan: false`、`mode: rule`、`dns`（`enable: true`、`ipv6: true`、`enhanced-mode: fake-ip`、`fake-ip-range: 198.18.0.1/16`、自动生成的 `fake-ip-filter`、`default-nameserver` / `nameserver` / `proxy-server-nameserver`）、SS 节点（`udp: true`、`serverPSK:userPSK`）、入口策略组、`dialer-proxy`、`proxy-groups: RelayCat`、`MATCH,RelayCat` | ✅ 为落地节点生成 `dialer-proxy` 指向入口策略组 |
+| **Surge Profile** | `[General]`、`[Proxy]`（`ss, host, port, encrypt-method=…, password="server:user", udp-relay=true`）、`underlying-proxy`、`[Proxy Group]`（入口策略组 + `RelayCat`）、`[Rule] FINAL,RelayCat` | ✅ 为落地节点生成 `underlying-proxy` 指向入口策略组 |
 | **SIP002 / SIP022 URI** | 每节点一行；2022 方法严格使用百分号编码的明文 `method:serverPSK:userPSK` userinfo（不做 Base64URL），IPv6 地址加括号，tag 百分号编码 | ❌ 链接格式无法表达，返回明确兼容性警告 |
 | **Shadowrocket 兼容链接** | 每节点一行，使用 URL-safe Base64 userinfo（`base64url(method:serverPSK:userPSK)`），绕过部分 Shadowrocket 版本错误地把 `%2B`/`%2F`/`%3D` 当字面量解析的问题 | ❌ 返回兼容性警告，提示导入后验证 |
 
-- 入口策略：在导出界面为每个落地节点选择另一台已选服务器作为入口节点（或默认直连）；服务端校验入口与落地都在本次选择中、不能自引用、无环。
-- 导出前二次确认：前端弹窗说明将显示明文秘密并要求输入 `EXPORT`；后端 `POST /api/exports` 同样要求 `"confirm":"EXPORT"`，否则返回 `400 confirmation_required`。
-- 导出响应包含明文配置，但接口 `Cache-Control: no-store`，不写入日志/审计。审计事件只记录设备、格式、服务器数量、服务器节点名与入口策略摘要。
-- 文件权限：Web 下载由浏览器管理保存位置；CLI `relaycat export` 强制以 `0600` 创建目标文件并在覆盖时要求 `--force`；前端提醒下载后执行 `chmod 600`。
+- **Mihomo DNS / fake-ip-filter**：`fake-ip-filter` 自动包含本次导出中每个代理服务器的域名 host（`PublicHost` 优先，否则 `Host`），去重并跳过 IP 字面量（含 IPv6），另附 `localhost`、`*.lan`、`*.local`、`+.local`、`+.msftconnecttest.com`、`+.msftncsi.com` 等本地过滤项，避免代理服务器域名被 fake-IP 接管后造成连接回流/TUN 环。
+- **统一入口策略组**：导出界面可启用并配置策略组名称（默认 `RelayCat Transit`）、落地节点与模式。`include_all` 采用 Cathrix 风格：生成独立 `select` 组，`include-all: true`、以锚定正则 `exclude-filter` 排除落地节点、`proxies: ["DIRECT"]`；`selected` 模式在组中显式列出选定的入口候选节点并追加 `DIRECT`。落地节点写入 `dialer-proxy`（Mihomo）或 `underlying-proxy`（Surge）指向该组；服务端校验名称合法/非保留/不与节点或主组冲突、落地与入口节点均在本次导出范围内、入口与落地不重合且不会形成环。一次导出只生成一个共享策略组；不同落地节点需要不同入口时请分别导出。
+- **单设备 API**：`POST /api/exports` 接收 `device_id`、`format`、`server_ids`、可选 `entry_policy`（`{enabled, name, mode, landing_server_ids, entry_server_ids}`）与 `confirm: "EXPORT"`，返回 `{format, filename, content_type, content, warnings, entry_applied}`。单设备导出要求策略涉及的服务器都在 `server_ids` 中。
+- **批量导出（ZIP）**：界面支持选择多台设备与多种格式（同一设备可同时选择多种格式），并为每台设备单独勾选导出节点；`POST /api/exports/batch` 接收 1–32 个 `items: [{device_id, format, server_ids}]`（不得重复 `(device_id, format)`）、共享 `entry_policy` 与 `"confirm":"EXPORT"`，返回 `{filename, content_type: "application/zip", size, content_base64, files}`；`files` 逐项给出设备、格式、文件名、节点数、`entry_applied` 与警告。共享策略按各设备已选节点取交集后应用；某设备落地节点存在但缺少入口候选会返回明确错误。非链式格式（SIP002 / Shadowrocket）忽略入口策略并返回警告。
+- 导出前二次确认：前端弹窗说明将显示/打包明文秘密并要求输入 `EXPORT`；后端单设备与批量接口都要求 `"confirm":"EXPORT"`，否则返回 `400 confirmation_required`。
+- 导出响应包含明文配置或 Base64 ZIP，但接口 `Cache-Control: no-store`，不写入日志/审计，也不在服务端落盘。审计事件只记录设备、格式、服务器数量、服务器 ID 与入口策略摘要（不记录内容或 PSK）。ZIP 内每个文件条目权限标记为 `0600`，文件名冲突时自动追加序号。
+- 文件权限：Web 下载由浏览器管理保存位置（解压后的权限由浏览器/系统决定）；CLI `relaycat export` 强制以 `0600` 创建目标文件并在覆盖时要求 `--force`；前端提醒下载后执行 `chmod 600`。
 - 不提供任何上传到第三方订阅转换服务的功能。
 
 ---
@@ -354,7 +360,7 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 - **Vault 锁定门禁**：所有受保护 API 在 Vault 锁定时首先返回 `423 vault_locked`，与前端是否隐藏按钮无关；锁定即刻清空会话表与活动时间。
 - **解锁限速**：密码/硬件/恢复码解锁共享速率限制器；每 5 次失败锁定 30 秒，随后每次触发翻倍至最多 5 分钟；成功解锁重置。锁定期间返回 `429` 与 `Retry-After`。
 - **安全响应头**：严格 CSP（`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`、`Permissions-Policy`、COOP/CORP；API 全部 `Cache-Control: no-store`。
-- **输入与请求限制**：JSON 严格解码（拒绝未知字段/尾随数据）、`Content-Type: application/json` 强制、按路由限制请求体（认证 8 KiB、一般 32/128 KiB、导出 64 KiB，超限 413）、HTTP Server 设置 `ReadHeaderTimeout 5s`、`ReadTimeout 30s`、`WriteTimeout 65s`、`IdleTimeout 90s`、`MaxHeaderBytes 16 KiB`。所有远程操作有独立 context 超时；任务队列并发上限 2、单任务超时 8 分钟；Panic 恢复并记录结构化日志。
+- **输入与请求限制**：JSON 严格解码（拒绝未知字段/尾随数据）、`Content-Type: application/json` 强制、按路由限制请求体（认证 8 KiB、一般 32/128 KiB、导出/批量导出 256 KiB，超限 413）、HTTP Server 设置 `ReadHeaderTimeout 5s`、`ReadTimeout 30s`、`WriteTimeout 65s`、`IdleTimeout 90s`、`MaxHeaderBytes 16 KiB`。所有远程操作有独立 context 超时；任务队列并发上限 2、单任务超时 8 分钟；Panic 恢复并记录结构化日志。
 - **XSS 防护**：前端为原生 JS，不使用 `innerHTML`、`eval`、`new Function`，所有动态文本经 `textContent`/DOM API 写入；不引用任何外部脚本、字体、CDN、统计脚本或图片；CSP 禁止内联脚本/样式。
 - **秘密显示**：API 列表与详情不返回 SSH 私钥、PSK、Server PSK；PSK 只在确认后的导出响应中返回；恢复码只在注册响应中返回一次；一次性秘密弹窗关闭时清除 DOM 文本；前端不使用 `localStorage`/`sessionStorage`，CSRF Token 仅保存在 JS 内存。
 - **静态资源**：`go:embed` 嵌入，仅显式允许 `/`、`/assets/app.js`、`/assets/styles.css`，其余 404。
@@ -461,7 +467,7 @@ make fuzz               # 各 Fuzz 目标 10 秒
 - **SSH**：固定 Host Key、匹配/变化检测、捕获探测指纹、认证失败不泄露指纹、ECDSA P-521 独立密钥、Agent 空/有密钥、地址/端口/用户名注入校验。
 - **引导**：脚本包含 restrict/forced command/sudoers 精确规则/沙箱单元且不触碰 sshd 配置；非法输入拒绝；通过真实 SSH 通道的引导流程测试。
 - **协议/Helper**：严格 JSON、未知操作/字段/尾随数据、非白名单参数、非固定版本拒绝、路径穿越备份 ID、参数白名单；模拟 `sing-box check` 失败、重启失败、验证失败三类自动回滚；首次部署失败清理；备份加密/篡改/清理；安装 SHA-256 失败。
-- **配置生成/导出**：Mihomo YAML、Surge、SIP002/SIP022、Shadowrocket、IPv6 与编码、入口链 `dialer-proxy`/`underlying-proxy`、环检测、非法密钥/主机/端口、URI 解析错误与 Fuzz。
+- **配置生成/导出**：Mihomo YAML（`dns.fake-ip-filter` 覆盖所有代理服务器域名且跳过 IP、`dialer-proxy`）、Surge（`underlying-proxy`）、统一入口策略组（`include_all` / `selected` + `DIRECT`、排除正则转义）、批量 ZIP（多设备 × 多格式、条目 `0600`、逐设备凭据隔离、审计无明文）、SIP002/SIP022、Shadowrocket、IPv6 与编码、环检测、非法密钥/主机/端口、URI 解析错误与 Fuzz。
 - **SS2022**：16/32 字节严格长度、跨算法拒绝、非法 Base64、组合密码解析、SIP023 用户名与 Fuzz。
 - **Provision**：授权失败清理、设备密钥轮换失败保留旧密钥、服务器密钥轮换失败保留全部旧密钥、多服务器停用失败补偿、启用/撤销、独立撤销单凭据失败保留访问。
 - **任务**：队列执行、并发上限 2、失败/回滚标记、Panic 捕获、重启后中断任务标记失败。

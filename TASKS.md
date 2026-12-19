@@ -48,7 +48,8 @@
 - [x] 页面：Vault Unlock、Overview、Servers、Server Detail、Devices、Proxy Credentials、Configuration Export、Deployment Tasks、Audit Log、Security Settings
 - [x] 高风险操作二次确认（指纹重新粘贴、sudo 确认、停用/撤销/轮换/服务停止/删除槽位要求输入确认文本）
 - [x] 默认不显示 SSH 私钥/PSK；导出秘密配置前输入 `EXPORT` 二次确认；后端同样校验
-- [x] Mihomo YAML（`dialer-proxy`）、Surge Profile（`underlying-proxy`）、SIP002/SIP022 URI、Shadowrocket 兼容链接；入口策略与环检测；兼容性提示
+- [x] Mihomo YAML（`dns.fake-ip-filter` 覆盖全部代理服务器域名、`dialer-proxy`）、Surge Profile（`underlying-proxy`）、SIP002/SIP022 URI、Shadowrocket 兼容链接；统一入口策略组（`include_all` / `selected` + `DIRECT`）、名称/范围/环检测；兼容性提示
+- [x] 批量导出：多设备 × 多格式（同设备可多格式、每设备可选节点）打包 ZIP；`POST /api/exports/batch`；`EXPORT` 二次确认；ZIP 条目 `0600`；逐文件 `entry_applied`/警告；共享策略按设备取交集；审计不含秘密
 - [x] 前端全部资源 `go:embed` 嵌入；无外部 CDN/字体/脚本/遥测；无 innerHTML/localStorage
 - [x] 任务队列：持久化、并发上限 2、失败/回滚状态、Panic 捕获、重启中断标记
 - [x] CLI：`serve`、`version`、`doctor`、`backup`、`restore`，另实现 `export`（0600 文件 + EXPORT 确认）；`serve`/`restore` 数据目录排他锁
