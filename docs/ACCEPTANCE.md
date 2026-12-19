@@ -55,8 +55,10 @@
 
 ## 后续本地自动化验证（未使用真实服务器）
 
-- 2026-12-19：配置导出增强通过本地 Go 单元/集成测试、`go vet` 与前端静态检查，未接触真实服务器或真实密钥：
-  - Mihomo YAML 输出 `dns.fake-ip-filter`，覆盖全部代理服务器域名（去重并跳过 IP 字面量）；
+- 2026-12-19：配置导出增强通过本地 Go 单元/集成测试、`go vet`、前端静态检查与无头 Chrome 页面冒烟测试，未接触真实服务器或真实密钥：
+  - Mihomo YAML 输出 `dns.fake-ip-filter`，覆盖全部代理/已有节点域名（去重并跳过 IP 字面量）；`ip-version` 通过可注入解析器自动判断 `dual`/`ipv4`/`ipv6`；
   - 统一入口策略组（`include_all` / `selected` + `DIRECT`）及 `dialer-proxy` / `underlying-proxy`、名称/范围/环校验；
-  - 单设备与批量 ZIP 导出（多设备 × 多格式、同设备多格式、每设备节点选择、`EXPORT` 二次确认、ZIP 条目 `0600`、逐设备凭据隔离、审计无明文）；
+  - 已有/不可管理节点：Vault 加密存储、API/UI 列表脱敏、无头浏览器增删交互与导出纳入 YAML/Surge/URI；
+  - 输出覆写配置：`[YAML]` 补丁格式（`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`、用户输入目标主策略组、逐节点 Transit 组）在单设备、合并导出与 CLI/API/UI 均通过验证；
+  - 批量导出将多设备与已有节点合并写入同一个 YAML/conf（不再打包 ZIP），`EXPORT` 二次确认，审计无明文；
   - 本文档不包含任何真实服务器标识或明文密钥。

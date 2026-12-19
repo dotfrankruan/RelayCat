@@ -155,7 +155,8 @@ make fuzz        # 各 Fuzz 目标各运行 10 秒
 3. 通过独立可信渠道核对 Host Key 指纹，重新粘贴指纹确认，明确勾选允许 sudo 引导；选择服务器名称、SS2022 方法（默认 AES-128-GCM）与代理端口（默认从 `18443` 起选择空闲端口，要求 `≥1024`，不使用 80/443）。提交后生成任务并异步引导。
 4. 引导完成后，在服务器卡片点击「安装 sing-box」，下载/校验/安装固定版本并首次部署。
 5. 在「设备」中添加设备（如 MacBook、iPhone、iPad、OpenWrt Router），再「授权服务器」。每个设备在每个服务器上获得独立的 SIP023 用户名与独立 SS2022 用户 PSK；只有部署并验证成功后才写入 Vault。
-6. 在「配置导出」选择单设备导出或批量导出（多设备 × 多格式，打包为 ZIP），选择节点与可选统一入口策略，输入 `EXPORT` 二次确认后导出。页面默认不显示任何明文 PSK 或 SSH 私钥。
+6. 在「配置导出」选择单设备导出或批量导出（多台设备/已有节点合并写入同一个配置文件），按需勾选「输出覆写配置」生成 `[YAML]` 增量补丁，选择节点与可选入口策略，输入 `EXPORT` 二次确认后导出。页面默认不显示任何明文 PSK 或 SSH 私钥。
+6.1 已有外部节点可在「已有节点」页手动添加；它们会被标注为「无法管理」，RelayCat 仅加密保存凭据并在导出时照常写入配置。
 7. 测试密钥轮换与独立撤销：「代理凭据」页可轮换设备密钥或撤销单条凭据；服务器详情页可轮换服务器密钥（同时轮换全部未撤销用户密钥）或做服务启停；「设备」页可停用/启用/撤销设备。
 
 `serve` 只接受 loopback 监听地址（`127.0.0.1`、`::1`、`localhost`），传入 `0.0.0.0` 或其他地址会被拒绝。
@@ -171,9 +172,10 @@ relaycat doctor  [--data-dir DIR]
 relaycat backup  [--data-dir DIR] [--out FILE] [--force]
 relaycat restore [--data-dir DIR] --in FILE [--force]
 relaycat export  [--data-dir DIR] --device NAME_OR_ID [--format mihomo|surge|sip002|shadowrocket]
-                 [--servers ID,ID] [--out FILE] [--force]
+                 [--servers ID,ID] [--existing ID_OR_NAME,...] [--out FILE] [--force]
                  [--transit-name NAME] [--transit-mode include_all|selected]
                  [--transit-landing ID,ID] [--transit-entry ID,ID | --entry landing=entry]
+                 [--output-override] [--override-group Proxies]
 ```
 
 - `doctor` 不修改 Vault、不打印秘密；检查数据目录/数据库权限、Schema、SQLite 完整性、Vault 槽位、内嵌产物与运行时硬件解锁能力。
@@ -181,6 +183,7 @@ relaycat export  [--data-dir DIR] --device NAME_OR_ID [--format mihomo|surge|sip
 - `restore` 先只读校验备份（SQLite 完整性、Schema 版本、核心表），默认拒绝覆盖已有数据库；`--force` 会把旧数据库及 `-wal`/`-shm` 保留为 `.pre-restore-<timestamp>` 再原子替换。`serve` 持有数据目录排他锁时 `restore` 会拒绝执行，请先停止服务。
 - `export` 在终端中隐藏读取 Vault 密码，要求输入 `EXPORT` 二次确认，只写文件、不向 stdout 打印明文；目标文件默认 `0600`，默认不覆盖已有文件，拒绝导出停用/撤销设备或未授权服务器。
 - `export` 的 `--transit-name` / `--transit-mode` / `--transit-landing` / `--transit-entry` 生成统一入口策略组；旧的 `--entry landing=entry` 作为 `selected` 模式简写保留（多个落地节点共享同一入口候选集合）；对 SIP002 / Shadowrocket 等不支持链式代理的格式会给出警告并忽略入口策略。
+- `export --existing` 可将手动添加的已有/外部节点与托管节点一起写入 YAML/conf/URI；`--output-override`（仅 Mihomo YAML）输出 `[YAML]` 增量覆写补丁，`--override-group` 指定目标主策略组名称（默认 `Proxies`）。
 
 ---
 
@@ -334,20 +337,27 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 
 | 格式 | 内容 | 入口链支持 |
 | --- | --- | --- |
-| **Mihomo YAML** | 完整配置：`mixed-port: 7890`、`allow-lan: false`、`mode: rule`、`dns`（`enable: true`、`ipv6: true`、`enhanced-mode: fake-ip`、`fake-ip-range: 198.18.0.1/16`、自动生成的 `fake-ip-filter`、`default-nameserver` / `nameserver` / `proxy-server-nameserver`）、SS 节点（`udp: true`、`serverPSK:userPSK`）、入口策略组、`dialer-proxy`、`proxy-groups: RelayCat`、`MATCH,RelayCat` | ✅ 为落地节点生成 `dialer-proxy` 指向入口策略组 |
+| **Mihomo YAML** | 完整配置：`mixed-port: 7890`、`allow-lan: false`、`mode: rule`、`dns`（`enable: true`、`ipv6: true`、`enhanced-mode: fake-ip`、`fake-ip-range: 198.18.0.1/16`、自动生成的 `fake-ip-filter`、`default-nameserver` / `nameserver` / `proxy-server-nameserver`）、SS 节点（`udp: true`、`ip-version` 自动判断、`serverPSK:userPSK` 或已有节点密码）、入口策略组、`dialer-proxy`、`proxy-groups: RelayCat`、`MATCH,RelayCat`；勾选「输出覆写配置」时改为 `[YAML]` 增量补丁 | ✅ 为落地节点生成 `dialer-proxy` 指向入口策略组；覆写模式自动逐节点生成 Transit 组 |
 | **Surge Profile** | `[General]`、`[Proxy]`（`ss, host, port, encrypt-method=…, password="server:user", udp-relay=true`）、`underlying-proxy`、`[Proxy Group]`（入口策略组 + `RelayCat`）、`[Rule] FINAL,RelayCat` | ✅ 为落地节点生成 `underlying-proxy` 指向入口策略组 |
 | **SIP002 / SIP022 URI** | 每节点一行；2022 方法严格使用百分号编码的明文 `method:serverPSK:userPSK` userinfo（不做 Base64URL），IPv6 地址加括号，tag 百分号编码 | ❌ 链接格式无法表达，返回明确兼容性警告 |
 | **Shadowrocket 兼容链接** | 每节点一行，使用 URL-safe Base64 userinfo（`base64url(method:serverPSK:userPSK)`），绕过部分 Shadowrocket 版本错误地把 `%2B`/`%2F`/`%3D` 当字面量解析的问题 | ❌ 返回兼容性警告，提示导入后验证 |
 
-- **Mihomo DNS / fake-ip-filter**：`fake-ip-filter` 自动包含本次导出中每个代理服务器的域名 host（`PublicHost` 优先，否则 `Host`），去重并跳过 IP 字面量（含 IPv6），另附 `localhost`、`*.lan`、`*.local`、`+.local`、`+.msftconnecttest.com`、`+.msftncsi.com` 等本地过滤项，避免代理服务器域名被 fake-IP 接管后造成连接回流/TUN 环。
+- **Mihomo DNS / fake-ip-filter**：`fake-ip-filter` 自动包含本次导出中每个节点的域名 host（`PublicHost` 优先，否则 `Host`），去重并跳过 IP 字面量（含 IPv6），另附 `localhost`、`*.lan`、`*.local`、`+.local`、`+.msftconnecttest.com`、`+.msftncsi.com` 等本地过滤项，避免代理服务器域名被 fake-IP 接管后造成连接回流/TUN 环。
+- **`ip-version` 自动判断**：每个 Mihomo 节点输出 `ip-version`。IP 字面量 IPv4 输出 `ipv4`、IPv6 输出 `ipv6`；域名通过本机系统 DNS 解析 A/AAAA 记录，双栈（同时有 IPv4/IPv6）输出 `dual`，仅 IPv4/IPv6 分别输出 `ipv4`/`ipv6`，解析失败、返回 fake-IP（`198.18.0.0/15` / `fdfe:dcba:9876::/48`）或未知时回退 `dual`。测试可注入确定性解析器。
 - **统一入口策略组**：导出界面可启用并配置策略组名称（默认 `RelayCat Transit`）、落地节点与模式。`include_all` 采用 Cathrix 风格：生成独立 `select` 组，`include-all: true`、以锚定正则 `exclude-filter` 排除落地节点、`proxies: ["DIRECT"]`；`selected` 模式在组中显式列出选定的入口候选节点并追加 `DIRECT`。落地节点写入 `dialer-proxy`（Mihomo）或 `underlying-proxy`（Surge）指向该组；服务端校验名称合法/非保留/不与节点或主组冲突、落地与入口节点均在本次导出范围内、入口与落地不重合且不会形成环。一次导出只生成一个共享策略组；不同落地节点需要不同入口时请分别导出。
-- **单设备 API**：`POST /api/exports` 接收 `device_id`、`format`、`server_ids`、可选 `entry_policy`（`{enabled, name, mode, landing_server_ids, entry_server_ids}`）与 `confirm: "EXPORT"`，返回 `{format, filename, content_type, content, warnings, entry_applied}`。单设备导出要求策略涉及的服务器都在 `server_ids` 中。
-- **批量导出（ZIP）**：界面支持选择多台设备与多种格式（同一设备可同时选择多种格式），并为每台设备单独勾选导出节点；`POST /api/exports/batch` 接收 1–32 个 `items: [{device_id, format, server_ids}]`（不得重复 `(device_id, format)`）、共享 `entry_policy` 与 `"confirm":"EXPORT"`，返回 `{filename, content_type: "application/zip", size, content_base64, files}`；`files` 逐项给出设备、格式、文件名、节点数、`entry_applied` 与警告。共享策略按各设备已选节点取交集后应用；某设备落地节点存在但缺少入口候选会返回明确错误。非链式格式（SIP002 / Shadowrocket）忽略入口策略并返回警告。
-- 导出前二次确认：前端弹窗说明将显示/打包明文秘密并要求输入 `EXPORT`；后端单设备与批量接口都要求 `"confirm":"EXPORT"`，否则返回 `400 confirmation_required`。
-- 导出响应包含明文配置或 Base64 ZIP，但接口 `Cache-Control: no-store`，不写入日志/审计，也不在服务端落盘。审计事件只记录设备、格式、服务器数量、服务器 ID 与入口策略摘要（不记录内容或 PSK）。ZIP 内每个文件条目权限标记为 `0600`，文件名冲突时自动追加序号。
-- 文件权限：Web 下载由浏览器管理保存位置（解压后的权限由浏览器/系统决定）；CLI `relaycat export` 强制以 `0600` 创建目标文件并在覆盖时要求 `--force`；前端提醒下载后执行 `chmod 600`。
+- **已有节点（无法管理）**：新增「已有节点」页面与 `/api/existing-nodes` API（`GET` / `POST` / `DELETE`），可手动录入外部 Shadowsocks 节点的名称（≤48 字符）、地址、端口、加密方式与密码。记录保存在 Vault 加密记录中，列表/响应只返回 `{managed:false, unmanaged:true}` 与地址/方法，不返回密码；审计不记录密码。支持 SS2022 的 `serverPSK:userPSK` 或单个 Base64 密钥，也支持常见经典 SS 加密方式（如 `aes-256-gcm`、`chacha20-ietf-poly1305`）。这些节点无法部署、轮换或撤销，但会在 Mihomo YAML / Surge / SIP002 / Shadowrocket 导出中作为普通节点出现，也可作为入口策略的落地/入口候选 ID。
+- **输出覆写配置**：导出选项勾选「输出覆写配置」后（仅 Mihomo YAML，API 字段 `output_override: true`、`override_group` 默认 `Proxies`），输出以 `[YAML]` 开头的增量补丁：
+  - `proxies+`：追加所有导出节点，包含 `ip-version` 与 `dialer-proxy: "<节点名> Transit"`；
+  - `proxy-groups+`：为每个节点生成独立 `select` 组（`include-all: true`、`exclude-filter` 排除自身、`proxies: ["DIRECT"]`）；
+  - `proxy-groups*`：`where.name` 为用户输入的目标主策略组名称（默认 `Proxies`），`set.+proxies` 追加所有节点名；
+  - `dns.fake-ip-filter+`：追加所有节点域名（跳过 IP）。
+  覆写模式自动生成逐节点 Transit 组，手动入口策略配置不会应用并会在响应警告中说明。
+- **单设备 API**：`POST /api/exports` 接收 `device_id`、`format`、`server_ids`（可空，但需至少选中一个 `existing_node_ids` 或服务器）、`existing_node_ids`、可选 `entry_policy`（`{enabled, name, mode, landing_server_ids, entry_server_ids}`）、`output_override`、`override_group` 与 `confirm: "EXPORT"`，返回 `{format, filename, content_type, content, warnings, entry_applied, node_count}`。单设备导出要求策略 ID 都在本次选中的服务器/已有节点范围内。
+- **批量导出（合并为单个文件）**：界面与 `POST /api/exports/batch` 将多台设备的节点、所选已有节点与共享入口策略写入**同一个配置文件**（默认 Mihomo YAML，不再生成多文件或 ZIP）。请求字段：`format`（默认 `mihomo`）、`items: [{device_id, server_ids}]`（最多 32 台设备，设备不得重复；若只导出已有节点可为空）、`existing_node_ids`、`entry_policy`、`output_override`、`override_group`、`"confirm":"EXPORT"`；响应与单设备一致。多设备合并时节点名使用 `<设备名> - <服务器名>` 以避免冲突；总节点数上限 256。非链式格式仍忽略入口策略并警告，覆写模式仍要求 Mihomo YAML。
+- 导出前二次确认：前端弹窗说明将输出/合并明文秘密并要求输入 `EXPORT`；后端单设备与批量接口都要求 `"confirm":"EXPORT"`，否则返回 `400 confirmation_required`。
+- 导出响应包含明文配置，但接口 `Cache-Control: no-store`，不写入日志/审计，也不在服务端落盘。审计事件只记录设备、格式、节点/服务器数量、ID 与入口策略摘要（不记录内容或 PSK）。
+- 文件权限：Web 下载由浏览器管理保存位置；CLI `relaycat export` 强制以 `0600` 创建目标文件并在覆盖时要求 `--force`；前端提醒下载后执行 `chmod 600`。
 - 不提供任何上传到第三方订阅转换服务的功能。
-
 ---
 
 ## Web Dashboard 安全
@@ -467,7 +477,7 @@ make fuzz               # 各 Fuzz 目标 10 秒
 - **SSH**：固定 Host Key、匹配/变化检测、捕获探测指纹、认证失败不泄露指纹、ECDSA P-521 独立密钥、Agent 空/有密钥、地址/端口/用户名注入校验。
 - **引导**：脚本包含 restrict/forced command/sudoers 精确规则/沙箱单元且不触碰 sshd 配置；非法输入拒绝；通过真实 SSH 通道的引导流程测试。
 - **协议/Helper**：严格 JSON、未知操作/字段/尾随数据、非白名单参数、非固定版本拒绝、路径穿越备份 ID、参数白名单；模拟 `sing-box check` 失败、重启失败、验证失败三类自动回滚；首次部署失败清理；备份加密/篡改/清理；安装 SHA-256 失败。
-- **配置生成/导出**：Mihomo YAML（`dns.fake-ip-filter` 覆盖所有代理服务器域名且跳过 IP、`dialer-proxy`）、Surge（`underlying-proxy`）、统一入口策略组（`include_all` / `selected` + `DIRECT`、排除正则转义）、批量 ZIP（多设备 × 多格式、条目 `0600`、逐设备凭据隔离、审计无明文）、SIP002/SIP022、Shadowrocket、IPv6 与编码、环检测、非法密钥/主机/端口、URI 解析错误与 Fuzz。
+- **配置生成/导出**：Mihomo YAML（`dns.fake-ip-filter` 覆盖所有代理服务器域名且跳过 IP、`ip-version` 自动判断、`dialer-proxy`、`[YAML]` 覆写补丁结构）、Surge（`underlying-proxy`）、统一入口策略组（`include_all` / `selected` + `DIRECT`、排除正则转义）、多设备合并单文件、已有节点加密 CRUD 与导出、逐个导出秘密隔离、SIP002/SIP022、Shadowrocket、IPv6 与编码、环检测、非法密钥/主机/端口、URI 解析错误与 Fuzz。
 - **SS2022**：16/32 字节严格长度、跨算法拒绝、非法 Base64、组合密码解析、SIP023 用户名与 Fuzz。
 - **Provision**：授权失败清理、设备密钥轮换失败保留旧密钥、服务器密钥轮换失败保留全部旧密钥、多服务器停用失败补偿、启用/撤销、独立撤销单凭据失败保留访问。
 - **任务**：队列执行、并发上限 2、失败/回滚标记、Panic 捕获、重启后中断任务标记失败。
@@ -487,6 +497,8 @@ make fuzz               # 各 Fuzz 目标 10 秒
 - **成功部署的 E2E 验证默认只使用一个活跃 SIP023 用户**（配置中排序最前用户）验证 TCP+UDP；实际客户端验收覆盖了多设备。
 - **代理端口的公网可达性由用户自行负责**：RelayCat 不修改防火墙/云安全组；不会自动开放端口。默认代理端口从 18443 起，不使用 80/443。
 - **管理端当前一次运行一个实例**（数据目录文件锁）；不支持多实例共享同一 Vault 的高可用。
+- **已有节点无法远程管理**：手动添加的外部节点仅保存凭据并参与导出，不提供部署、轮换、撤销或连通性验证；请自行保管有效凭据。
+- **`ip-version` 依赖本机解析结果**：域名节点由本机系统 DNS 探测 A/AAAA 记录；解析失败时输出 `dual` 由客户端决定。若需要强制特定协议族，请使用 IP 字面量或在客户端配置中调整。
 - **备份/导出仅面向单机本地操作**；不提供云同步。
 - **仅支持 systemd Linux 服务器**，不管理 OpenWrt/容器/非 Linux。
 - **公网测试端点限制**：开发工作机所在网络使用 fake-IP DNS/透明代理，未能在本机直接通过域名直连测试服务器公网 18443 完成外部链路测试；实际验收通过在测试服务器本机使用真实 sing-box 客户端连接 `127.0.0.1:18443` 以及 helper 内建 E2E 验证完成。服务器上端口监听于 `*:18443`（TCP+UDP）。

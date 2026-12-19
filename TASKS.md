@@ -45,14 +45,16 @@
 
 - [x] Dashboard 安全：loopback-only、Host 白名单、Origin 校验、CSRF、HttpOnly+SameSite=Strict Cookie、高熵 Session、CSP、安全头、请求体/超时限制、解锁限速、Vault 锁门禁、自动锁定
 - [x] Vault 解锁/初始化（含密码、恢复码、硬件槽位解锁入口与能力原因显示）
-- [x] 页面：Vault Unlock、Overview、Servers、Server Detail、Devices、Proxy Credentials、Configuration Export、Deployment Tasks、Audit Log、Security Settings
+- [x] 页面：Vault Unlock、Overview、Servers、Server Detail、已有节点（外部/不可管理）、Devices、Proxy Credentials、Configuration Export、Deployment Tasks、Audit Log、Security Settings
 - [x] 高风险操作二次确认（指纹重新粘贴、sudo 确认、停用/撤销/轮换/服务停止/删除槽位要求输入确认文本）
 - [x] 默认不显示 SSH 私钥/PSK；导出秘密配置前输入 `EXPORT` 二次确认；后端同样校验
-- [x] Mihomo YAML（`dns.fake-ip-filter` 覆盖全部代理服务器域名、`dialer-proxy`）、Surge Profile（`underlying-proxy`）、SIP002/SIP022 URI、Shadowrocket 兼容链接；统一入口策略组（`include_all` / `selected` + `DIRECT`）、名称/范围/环检测；兼容性提示
-- [x] 批量导出：多设备 × 多格式（同设备可多格式、每设备可选节点）打包 ZIP；`POST /api/exports/batch`；`EXPORT` 二次确认；ZIP 条目 `0600`；逐文件 `entry_applied`/警告；共享策略按设备取交集；审计不含秘密
+- [x] Mihomo YAML（`dns.fake-ip-filter` 覆盖全部代理服务器域名、`ip-version` 自动双栈/单栈判断、`dialer-proxy`）、Surge Profile（`underlying-proxy`）、SIP002/SIP022 URI、Shadowrocket 兼容链接；统一入口策略组（`include_all` / `selected` + `DIRECT`）、名称/范围/环检测；兼容性提示
+- [x] 输出覆写配置选项：`output_override` + 用户输入目标主策略组（默认 `Proxies`）→ `[YAML]` 补丁（`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`，逐节点自动 Transit 组）
+- [x] 批量导出合并为单个配置文件（多设备 + 已有节点 + 入口策略写入同一 YAML/conf）；`POST /api/exports/batch`；`EXPORT` 二次确认；逐节点命名隔离与自动 `ip-version`；审计不含秘密
+- [x] 已有节点（外部/不可管理）：加密 CRUD、API/UI 列表脱敏、标注无法管理；可作为普通节点和入口策略候选参与全部导出格式
 - [x] 前端全部资源 `go:embed` 嵌入；无外部 CDN/字体/脚本/遥测；无 innerHTML/localStorage
 - [x] 任务队列：持久化、并发上限 2、失败/回滚状态、Panic 捕获、重启中断标记
-- [x] CLI：`serve`、`version`、`doctor`、`backup`、`restore`，另实现 `export`（0600 文件 + EXPORT 确认）；`serve`/`restore` 数据目录排他锁
+- [x] CLI：`serve`、`version`、`doctor`、`backup`、`restore`，另实现 `export`（0600 文件 + EXPORT 确认 + 入口策略 + `--existing` + `--output-override`）；`serve`/`restore` 数据目录排他锁
 - [x] 真实浏览器验收 Dashboard 页面渲染、解锁、导出弹窗与无 JS 错误
 - [x] 首次初始化时可选同时注册 Secure Enclave / YubiKey 硬件槽位（无需先解锁再配置；注册失败作为显式警告返回且不影响密码槽位）
 
