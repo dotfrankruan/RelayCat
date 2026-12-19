@@ -25,7 +25,7 @@
 - [x] 每服务器独立 ECDSA P-521 管理密钥，私钥仅加密存 Vault
 - [x] 结构化 JSON 协议（操作白名单、严格解码、类型校验、1 MiB 限制）
 - [x] `relaycat-remote` forced command 处理程序 + root 持有 `relaycat-helper` + sudoers 精确单命令规则
-- [x] 引导脚本：`relaycat`/`relaycat-sb` 账户、authorized_keys `restrict,command=`、sudoers、systemd 单元、ownership marker；不修改 sshd/防火墙/现有管理员
+- [x] 引导脚本：`relaycat`/`relaycat-sb` 账户、authorized_keys `restrict,command=`、sudoers、systemd 单元、ownership marker；引导阶段不修改 sshd/防火墙/现有管理员
 - [x] 参数严格校验与注入/穿越测试；protocol/helper/ssh/bootstrap 测试
 - [x] 真实 Linux 测试服务器引导与受限权限验证（验收记录已脱敏）
 
@@ -33,7 +33,7 @@
 
 - [x] sing-box v1.14.9 固定版本/URL/SHA-256/大小；安全解包；不运行 `curl | sh`；不覆盖系统包
 - [x] 严格服务端配置生成/校验（仅 SS2022 AES-128/256、单 inbound、单 direct outbound、用户名/PSK 唯一性）
-- [x] `config.apply`：check → AES-256-GCM 加密备份 → 原子替换 → 重启 → 监听 + 真实 TCP/UDP E2E → 失败自动回滚；备份保留 10 份
+- [x] `config.apply`：check → UFW 已启用时自动放行代理端口 TCP/UDP（不 enable/reset，失败则中止且不改配置）→ AES-256-GCM 加密备份 → 原子替换 → 重启 → 监听 + 真实 TCP/UDP E2E → 失败自动回滚；备份保留 10 份；`ApplyResult` 返回 `firewall_status`/`firewall_note`
 - [x] `config.rollback` / `backups.list` / `service.*` 操作
 - [x] SS2022 密钥严格长度校验/`crypto/rand` 生成；SIP023 组合密码；Fuzz
 - [x] Device / Credential 加密模型；每设备×每服务器独立用户与 PSK

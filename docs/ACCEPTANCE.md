@@ -48,7 +48,7 @@
 
 ## 验收环境说明与限制
 
-- **公网代理端口外部链路测试受限**：开发机所在网络环境存在透明代理/DNS 拦截，无法从开发机直接对测试服务器公网代理端口完成真实链路测试；因此第 8 步的真实 sing-box 客户端 TCP/UDP 验证在测试服务器本机针对 `127.0.0.1:18443` 执行，同时依赖 helper 在每次部署时通过运行中的 SS2022 入站完成独立 E2E 验证。测试服务器上确认代理端口 TCP/UDP 正常监听；生产环境仍需用户自行确保云安全组/防火墙放行所选代理端口（RelayCat 按设计不修改防火墙）。
+- **公网代理端口外部链路测试受限**：开发机所在网络环境存在透明代理/DNS 拦截，无法从开发机直接对测试服务器公网代理端口完成真实链路测试；因此第 8 步的真实 sing-box 客户端 TCP/UDP 验证在测试服务器本机针对 `127.0.0.1:18443` 执行，同时依赖 helper 在每次部署时通过运行中的 SS2022 入站完成独立 E2E 验证。测试服务器上确认代理端口 TCP/UDP 正常监听。历史验收版本未自动处理 UFW；当前版本在部署检测到已启用 UFW 时会自动放行代理端口 TCP/UDP（见后续本地验证），云安全组及其他防火墙仍需用户自行放行。
 - **Secure Enclave**：槽位使用真实 Secure Enclave P-256 硬件密钥令牌 + ECDH，并启用 `UserPresence` 访问控制；自动化测试通过关闭交互上下文验证硬件会拒绝静默操作（`User interaction required`）。真实 Touch ID / 系统密码弹窗需要人工在场确认，界面会在解锁时提示「请在 Touch ID 或系统密码提示中确认」。
 - **YubiKey**：Provider 使用 OTP 槽位 2 的 HMAC-SHA1 challenge-response + HKDF；开发环境如无物理 YubiKey，运行时检测会如实显示不可用原因；使用前需用户自行确认槽位 2 已配置为带触摸的 challenge-response，RelayCat 不会修改 YubiKey 配置。
 - **本地 Vault**：验收用数据目录与解锁凭据仅保存在本机，不进入仓库；验收后可按需重新初始化个人 Vault。
@@ -62,4 +62,5 @@
   - 输出覆写配置：`[YAML]` 补丁格式（`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`、用户输入目标主策略组、逐节点 Transit 组）在单设备、合并导出与 CLI/API/UI 均通过验证；
   - Unicode 输出与服务器重命名：国旗 emoji/中文在 YAML 覆写补丁与完整配置中保持原样 UTF-8（解析 round-trip 一致），`PATCH /api/servers/{id}` 重命名（支持 Unicode、拒绝非法名称、不改远程配置、凭据视图同步名称、审计无密钥）；
   - 批量导出将多设备与已有节点合并写入同一个 YAML/conf（不再打包 ZIP），`EXPORT` 二次确认，审计无明文；
+  - UFW 自动处理：helper 在已启用 UFW 时仅调用固定 `ufw allow <port>/tcp` 与 `<port>/udp`（幂等、不修改 SSH/其他规则、不启用/重置 UFW）；未启用/未安装 UFW 不修改规则；`ufw status`/`ufw allow` 失败返回 `firewall_failed` 且不改变当前配置/服务/备份；测试覆盖成功、未启用、未安装、失败中止与状态解析。
   - 本文档不包含任何真实服务器标识或明文密钥。

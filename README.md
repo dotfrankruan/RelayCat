@@ -250,7 +250,7 @@ restrict,command="/usr/local/libexec/relaycat/relaycat-remote" ecdsa-sha2-nistp5
 relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 ```
 
-- 写入 `relaycat-sing-box.service` 并 `systemctl daemon-reload`；不修改 SSH 端口、`sshd_config`、防火墙或任何现有管理员账户/密钥。
+- 写入 `relaycat-sing-box.service` 并 `systemctl daemon-reload`；引导脚本本身不修改 SSH 端口、`sshd_config`、防火墙或任何现有管理员账户/密钥。后续部署配置时的 UFW 放行由 root helper 在 `config.apply` 中处理（见下文）。
 
 ---
 
@@ -264,7 +264,7 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 | --- | --- | --- |
 | `system.info` | `{}` | 返回 OS、架构、内核、systemd、服务状态、sing-box 版本、配置摘要、备份数量、活动服务/防火墙工具（不修改任何东西，不含秘密） |
 | `singbox.install` | `{"version":"1.14.9"}` | 仅接受固定版本；下载官方归档、校验 SHA-256/大小、安全解包、原子安装、校验 `version`、enable 服务 |
-| `config.apply` | `{"config":{...},"version_id":"<16 hex>"}` | 严格校验 RelayCat SS2022 服务端配置；check → 加密备份 → 原子替换 → 重启 → E2E 验证 → 失败自动回滚 |
+| `config.apply` | `{"config":{...},"version_id":"<16 hex>"}` | 严格校验 RelayCat SS2022 服务端配置；check → UFW 放行（若已启用）→ 加密备份 → 原子替换 → 重启 → E2E 验证 → 失败自动回滚 |
 | `config.rollback` | `{"backup_id":"<16 hex>"}` | 从 AES-256-GCM 加密备份恢复配置并执行同一验证/失败回滚流程 |
 | `backups.list` | `{}` | 列出加密备份的 ID、时间、大小 |
 | `service.status/start/stop/restart` | `{}` | 仅操作 `relaycat-sing-box.service`（start/restart 需要已部署配置） |
@@ -292,21 +292,22 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 
 1. 严格校验候选配置对象并规范化 JSON。
 2. 将候选写入 `0600` 临时文件，执行 `sing-box check -c <candidate>`；失败则当前配置不被修改，返回 `config_check_failed`。
-3. 读取当前有效配置并严格校验；使用 root-only AES-256-GCM 密钥加密备份到 `/var/lib/relaycat/backups/backup-<id>.rcb`（AAD 绑定备份 ID，`0600`），最多保留 10 份（自动清理最旧）。
-4. 以 `root:relaycat-sb 0640` 原子替换 `/etc/relaycat/sing-box/config.json`（同目录临时文件 `fsync` + `rename` + 目录 `fsync`）。
-5. `systemctl restart relaycat-sing-box.service`，等待 active，再等待本地监听端口就绪。
-6. **代理连通性验证**：当配置中存在活跃用户时，helper 在 `/run/relaycat-verify-*`（`0700`）写入临时 sing-box 客户端配置（`0600`），启动本地临时 SOCKS 客户端，通过正在运行的服务器 SS2022 入站认证，依次完成真实 TCP echo 与 SOCKS5 UDP Associate echo 测试；结束后终止进程并删除临时目录。无用户时仅验证服务状态与监听端口。
-7. 任意一步（重启、监听、TCP/UDP 验证）失败：
+3. **UFW 防火墙处理**：helper 查找 `ufw` 命令并执行只读的 `ufw status`。若检测到 `Status: active`，仅对候选配置的代理端口执行 `ufw allow <port>/tcp` 与 `ufw allow <port>/udp`（幂等、无 Shell 拼接、仅 TCP/UDP 两族端口），然后继续部署；`ApplyResult` 返回 `firewall_status`（`ufw-allowed` / `ufw-inactive` / `no-ufw`）与 `firewall_note`。若 UFW 未启用，则不修改任何防火墙规则并提示启用前手动放行；若 helper 未找到 ufw，则记录 `no-ufw`。若 `ufw status` 或 `ufw allow` 失败，返回 `firewall_failed` 且**不修改当前配置/服务/备份**。RelayCat 不会执行 `ufw enable/disable/reset`，不会修改 SSH 规则或其他既有规则；云安全组、firewalld/nftables/iptables 自定义规则仍需用户自行处理。
+4. 读取当前有效配置并严格校验；使用 root-only AES-256-GCM 密钥加密备份到 `/var/lib/relaycat/backups/backup-<id>.rcb`（AAD 绑定备份 ID，`0600`），最多保留 10 份（自动清理最旧）。
+5. 以 `root:relaycat-sb 0640` 原子替换 `/etc/relaycat/sing-box/config.json`（同目录临时文件 `fsync` + `rename` + 目录 `fsync`）。
+6. `systemctl restart relaycat-sing-box.service`，等待 active，再等待本地监听端口就绪。
+7. **代理连通性验证**：当配置中存在活跃用户时，helper 在 `/run/relaycat-verify-*`（`0700`）写入临时 sing-box 客户端配置（`0600`），启动本地临时 SOCKS 客户端，通过正在运行的服务器 SS2022 入站认证，依次完成真实 TCP echo 与 SOCKS5 UDP Associate echo 测试；结束后终止进程并删除临时目录。无用户时仅验证服务状态与监听端口。
+8. 任意一步（重启、监听、TCP/UDP 验证）失败：
    - 存在上一版本：原子恢复上一配置 → 重启 → 重新验证；返回 `apply_failed_rolled_back`，`rolled_back=true`、`previous_restored=true`。
    - 首次部署：停止服务、移除失败配置并返回 `apply_failed_no_previous`。
    - 回滚本身失败：返回 `apply_failed_rollback_failed` 并保留明确错误信息。
-8. 只有远端返回部署与验证成功后，Provision Service 才会写入 Vault（新配置版本、密钥轮换、授权状态等）。
+9. 只有远端返回部署与验证成功后，Provision Service 才会写入 Vault（新配置版本、密钥轮换、授权状态等）。
 
 > 说明：当前 helper 的 E2E 验证使用配置中排序最前的一个活跃 SIP023 用户来验证 TCP 与 UDP；其他用户的独立连通性由实际客户端验收覆盖。`sing-box check` 与严格 schema 校验覆盖所有用户密钥。
 
 ### 首次部署前检查
 
-探测阶段检查操作系统、CPU 架构（仅 amd64/arm64）、systemd、sudo 可用性、可用磁盘（引导要求 ≥50 MiB）、工具（base64/gzip/systemctl/visudo 等）、TCP/UDP 监听端口、已有 RelayCat 路径。系统信息接口还检测常见活动服务（nginx/caddy/apache/haproxy/bind/named/dnsmasq/coredns/unbound/sing-box/xray/v2ray/tailscaled/docker/ssh 等）与已安装的防火墙工具名称，但 **RelayCat 从不修改现有 Nginx/SSH/DNS 配置、不禁用防火墙、不改 SSH 端口、不自动占用 80/443**。
+探测阶段检查操作系统、CPU 架构（仅 amd64/arm64）、systemd、sudo 可用性、可用磁盘（引导要求 ≥50 MiB）、工具（base64/gzip/systemctl/visudo 等）、TCP/UDP 监听端口、已有 RelayCat 路径。系统信息接口还检测常见活动服务（nginx/caddy/apache/haproxy/bind/named/dnsmasq/coredns/unbound/sing-box/xray/v2ray/tailscaled/docker/ssh 等）与已安装的防火墙工具名称，但 **RelayCat 不修改现有 Nginx/SSH/DNS 配置、不启用/禁用/重置防火墙、不改 SSH 端口、不自动占用 80/443；仅在代理部署时对已启用的 UFW 追加 RelayCat 代理端口的 TCP/UDP allow 规则**。
 
 ### systemd 单元
 
@@ -433,7 +434,7 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
 - 目录/文件：`/usr/local/libexec/relaycat/{relaycat-helper,relaycat-remote,sing-box}`、`/etc/relaycat/`（`relaycat-owned.json`、`backup.key`、`sing-box/config.json`）、`/var/lib/relaycat/`（`.ssh/authorized_keys`、`backups/`）
 - `/etc/sudoers.d/relaycat`
 - `/etc/systemd/system/relaycat-sing-box.service`
-- 不新增公网管理端口；不修改 sshd、防火墙、现有 Nginx/DNS/其他服务。
+- 不新增公网管理端口；不修改 sshd、现有 Nginx/DNS/其他服务；不启用/禁用/重置防火墙，仅在部署时对已启用的 UFW 追加代理端口 TCP/UDP allow 规则。
 
 ### 卸载（在目标服务器上以管理员执行；先确认不再需要代理）
 
@@ -497,7 +498,8 @@ make fuzz               # 各 Fuzz 目标 10 秒
 - **YubiKey 槽位仅支持 OTP 槽位 2 的 HMAC-SHA1 challenge-response**，不自动配置 YubiKey。
 - **手动历史版本回滚未在 UI 提供**：部署失败时自动回滚到上一版本，并提供「重新部署当前配置」按 Vault 当前状态重建；历史版本仅展示，避免恢复旧配置时与 Vault 中密钥/撤销状态不一致。`config.rollback` 操作在 helper 层可用，但 UI/API 不提供任意旧版本回滚。
 - **成功部署的 E2E 验证默认只使用一个活跃 SIP023 用户**（配置中排序最前用户）验证 TCP+UDP；实际客户端验收覆盖了多设备。
-- **代理端口的公网可达性由用户自行负责**：RelayCat 不修改防火墙/云安全组；不会自动开放端口。默认代理端口从 18443 起，不使用 80/443。
+- **UFW 与云防火墙范围**：部署时若检测到已启用的 UFW，helper 会自动放行所选代理端口的 TCP/UDP；若 UFW 未启用则只做提示不修改规则（启用 UFW 前需手动放行端口）。RelayCat 不会启用/禁用/重置 UFW，也不会修改云安全组、外部硬件防火墙或 firewalld/nftables/iptables 自定义规则；这些仍需用户自行放行。默认代理端口从 18443 起，不使用 80/443。
+- **升级远端 helper**：服务器上已安装的 `relaycat-helper` 是引导时嵌入的静态二进制，不会自动在线升级；更新 RelayCat 后若需获得新的 helper 行为（例如 UFW 自动放行），需重新执行引导流程/重新注册该服务器或安装新 helper。
 - **管理端当前一次运行一个实例**（数据目录文件锁）；不支持多实例共享同一 Vault 的高可用。
 - **已有节点无法远程管理**：手动添加的外部节点仅保存凭据并参与导出，不提供部署、轮换、撤销或连通性验证；请自行保管有效凭据。
 - **`ip-version` 依赖本机解析结果**：域名节点由本机系统 DNS 探测 A/AAAA 记录；解析失败时输出 `dual` 由客户端决定。若需要强制特定协议族，请使用 IP 字面量或在客户端配置中调整。
