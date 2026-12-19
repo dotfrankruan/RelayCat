@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,34 @@ import (
 
 	"relaycat/internal/ss2022"
 )
+
+// DefaultTransitName is the default entry/transit policy group name used by
+// Mihomo dialer-proxy and Surge underlying-proxy chains.
+const DefaultTransitName = "RelayCat Transit"
+
+// EntryMode selects how the transit/entry policy group is populated.
+type EntryMode string
+
+const (
+	// EntryModeIncludeAll follows the Cathrix mixin style: the transit group
+	// uses include-all: true, excludes every landing node via exclude-filter,
+	// and offers DIRECT. All non-landing exported nodes can be chosen as entry.
+	EntryModeIncludeAll EntryMode = "include_all"
+	// EntryModeSelected lists explicit entry candidate node names in the
+	// transit group, followed by DIRECT.
+	EntryModeSelected EntryMode = "selected"
+)
+
+// TransitPolicy configures an entry/transit policy group. Landing nodes get
+// dialer-proxy (Mihomo) or underlying-proxy (Surge) pointing at Name, so the
+// client connects to the landing node through whichever entry the user selects
+// in the transit group.
+type TransitPolicy struct {
+	Name         string    `json:"name"`
+	Mode         EntryMode `json:"mode"`
+	EntryNames   []string  `json:"entry_names,omitempty"`
+	LandingNames []string  `json:"landing_names"`
+}
 
 // Format identifies an export format.
 type Format string
@@ -47,7 +76,6 @@ type Node struct {
 	Method     string `json:"method"`
 	ServerPSK  string `json:"-"`
 	UserPSK    string `json:"-"`
-	EntryName  string `json:"entry_name,omitempty"`
 }
 
 // Options configures an export.
@@ -55,6 +83,7 @@ type Options struct {
 	DeviceName string
 	Format     Format
 	Nodes      []Node
+	Transit    *TransitPolicy
 	Now        time.Time
 }
 
@@ -171,45 +200,119 @@ func validateNodes(nodes []Node) error {
 		if err := validateHostPort(n.Host, n.Port); err != nil {
 			return fmt.Errorf("node %q: %w", n.Name, err)
 		}
-		if n.EntryName != "" {
-			if n.EntryName == n.Name {
-				return fmt.Errorf("node %q cannot use itself as entry policy", n.Name)
-			}
-			if _, ok := byName[n.EntryName]; !ok {
-				return fmt.Errorf("node %q references unknown entry policy %q", n.Name, n.EntryName)
-			}
-		}
-	}
-	// Cycle detection in entry chains.
-	const (
-		unvisited = 0
-		visiting  = 1
-		done      = 2
-	)
-	state := map[string]int{}
-	var visit func(string) error
-	visit = func(name string) error {
-		switch state[name] {
-		case visiting:
-			return fmt.Errorf("entry policy cycle detected at %q", name)
-		case done:
-			return nil
-		}
-		state[name] = visiting
-		if e := byName[name].EntryName; e != "" {
-			if err := visit(e); err != nil {
-				return err
-			}
-		}
-		state[name] = done
-		return nil
-	}
-	for _, n := range nodes {
-		if err := visit(n.Name); err != nil {
-			return err
-		}
 	}
 	return nil
+}
+
+func normalizeTransitName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		name = DefaultTransitName
+	}
+	switch name {
+	case "DIRECT", "REJECT", "GLOBAL", "RelayCat", "COMPATIBLE", "PASS":
+		return "", fmt.Errorf("入口策略名称 %q 是保留名称", name)
+	}
+	if SanitizePolicyName(name) != name {
+		return "", errors.New("入口策略名称包含不允许的字符、超过 48 个字符或使用了保留名称")
+	}
+	return name, nil
+}
+
+// ValidateTransitName validates an entry/transit policy group name. An empty
+// name is valid and selects DefaultTransitName.
+func ValidateTransitName(raw string) error {
+	_, err := normalizeTransitName(raw)
+	return err
+}
+
+// normalizeTransit validates and canonicalizes an entry/transit policy.
+func normalizeTransit(p *TransitPolicy, nodes []Node) (*TransitPolicy, error) {
+	if p == nil {
+		return nil, nil
+	}
+	name, err := normalizeTransitName(p.Name)
+	if err != nil {
+		return nil, err
+	}
+	nodeSet := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		nodeSet[n.Name] = true
+	}
+	if nodeSet[name] {
+		return nil, fmt.Errorf("入口策略名称 %q 与节点名称冲突", name)
+	}
+	mode := p.Mode
+	if mode == "" {
+		mode = EntryModeIncludeAll
+	}
+	if mode != EntryModeIncludeAll && mode != EntryModeSelected {
+		return nil, fmt.Errorf("不支持的入口策略模式 %q", mode)
+	}
+	landing, err := uniqueNames(p.LandingNames, "落地节点", nodeSet)
+	if err != nil {
+		return nil, err
+	}
+	if len(landing) == 0 {
+		return nil, errors.New("启用入口策略时至少需要选择一个落地节点")
+	}
+	landingSet := make(map[string]bool, len(landing))
+	for _, n := range landing {
+		landingSet[n] = true
+	}
+	var entries []string
+	switch mode {
+	case EntryModeIncludeAll:
+		// Cathrix style: every selected node except landing nodes can be an
+		// entry candidate. Explicit entries are ignored in this mode.
+		if len(landing) >= len(nodes) {
+			return nil, errors.New("include_all 入口策略至少需要一个非落地节点作为入口候选")
+		}
+	case EntryModeSelected:
+		entries, err = uniqueNames(p.EntryNames, "入口候选节点", nodeSet)
+		if err != nil {
+			return nil, err
+		}
+		if len(entries) == 0 {
+			return nil, errors.New("selected 入口策略至少需要选择一个入口候选节点")
+		}
+		for _, n := range entries {
+			if landingSet[n] {
+				return nil, fmt.Errorf("落地节点 %q 不能同时作为入口候选（会形成代理环）", n)
+			}
+		}
+	}
+	return &TransitPolicy{Name: name, Mode: mode, EntryNames: entries, LandingNames: landing}, nil
+}
+
+func uniqueNames(in []string, what string, allowed map[string]bool) ([]string, error) {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("%s名称不能为空", what)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("%s %q 重复", what, name)
+		}
+		if !allowed[name] {
+			return nil, fmt.Errorf("%s %q 不在本次导出节点中", what, name)
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+// excludeFilterRegex builds an anchored alternation matching exactly the
+// landing node names. Mihomo evaluates exclude-filter with Go regexp.
+func excludeFilterRegex(names []string) string {
+	parts := make([]string, len(names))
+	for i, n := range names {
+		parts[i] = regexp.QuoteMeta(n)
+	}
+	return "^(" + strings.Join(parts, "|") + ")$"
 }
 
 func validateHostPort(host string, port int) error {
@@ -230,6 +333,10 @@ func Generate(opts Options) (Result, error) {
 	if err := validateNodes(opts.Nodes); err != nil {
 		return Result{}, err
 	}
+	transit, err := normalizeTransit(opts.Transit, opts.Nodes)
+	if err != nil {
+		return Result{}, fmt.Errorf("入口策略无效：%w", err)
+	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -243,33 +350,27 @@ func Generate(opts Options) (Result, error) {
 		ext      string
 		ctype    string
 		warnings []string
-		err      error
 	)
-	hasChain := false
-	for _, n := range opts.Nodes {
-		if n.EntryName != "" {
-			hasChain = true
-		}
-	}
+	hasChain := transit != nil
 	switch opts.Format {
 	case FormatMihomo:
-		content, err = renderMihomo(device, opts.Nodes)
+		content, err = renderMihomo(device, opts.Nodes, transit)
 		ext, ctype = "yaml", "text/yaml; charset=utf-8"
 	case FormatSurge:
-		content, err = renderSurge(device, opts.Nodes)
+		content, err = renderSurge(device, opts.Nodes, transit)
 		ext, ctype = "conf", "text/plain; charset=utf-8"
 	case FormatSIP002:
 		content, warnings = renderURIs(opts.Nodes, false)
 		ext, ctype = "txt", "text/plain; charset=utf-8"
 		if hasChain {
-			warnings = append(warnings, "SIP002 / SIP022 分享链接不包含入口链式代理（dialer-proxy / underlying-proxy）信息。")
+			warnings = append(warnings, "SIP002 / SIP022 分享链接不包含入口策略/链式代理（dialer-proxy / underlying-proxy）信息。")
 		}
 	case FormatShadowrocket:
 		content, warnings = renderURIs(opts.Nodes, true)
 		ext, ctype = "txt", "text/plain; charset=utf-8"
 		warnings = append(warnings, "Shadowrocket 兼容格式使用 URL-safe Base64 userinfo，以绕过部分 Shadowrocket 版本对百分号编码 SS2022 链接的兼容问题；导入后请验证连通性。")
 		if hasChain {
-			warnings = append(warnings, "Shadowrocket 链接不包含入口链式代理信息。")
+			warnings = append(warnings, "Shadowrocket 链接不包含入口策略/链式代理信息。")
 		}
 	}
 	if err != nil {
@@ -299,10 +400,23 @@ type mihomoProxy struct {
 	DialerProxy quotedString `yaml:"dialer-proxy,omitempty"`
 }
 
+type mihomoDNS struct {
+	Enable                bool           `yaml:"enable"`
+	IPv6                  bool           `yaml:"ipv6"`
+	EnhancedMode          string         `yaml:"enhanced-mode"`
+	FakeIPRange           string         `yaml:"fake-ip-range"`
+	FakeIPFilter          []quotedString `yaml:"fake-ip-filter"`
+	DefaultNameserver     []string       `yaml:"default-nameserver"`
+	Nameserver            []string       `yaml:"nameserver"`
+	ProxyServerNameserver []string       `yaml:"proxy-server-nameserver"`
+}
+
 type mihomoGroup struct {
-	Name    string   `yaml:"name"`
-	Type    string   `yaml:"type"`
-	Proxies []string `yaml:"proxies"`
+	Name          quotedString   `yaml:"name"`
+	Type          string         `yaml:"type"`
+	IncludeAll    bool           `yaml:"include-all,omitempty"`
+	ExcludeFilter quotedString   `yaml:"exclude-filter,omitempty"`
+	Proxies       []quotedString `yaml:"proxies,omitempty"`
 }
 
 type mihomoConfig struct {
@@ -311,27 +425,93 @@ type mihomoConfig struct {
 	Mode        string        `yaml:"mode"`
 	LogLevel    string        `yaml:"log-level"`
 	IPv6        bool          `yaml:"ipv6"`
+	DNS         mihomoDNS     `yaml:"dns"`
 	Proxies     []mihomoProxy `yaml:"proxies"`
 	ProxyGroups []mihomoGroup `yaml:"proxy-groups"`
 	Rules       []string      `yaml:"rules"`
 }
 
-func renderMihomo(device string, nodes []Node) (string, error) {
+// buildFakeIPFilter mirrors the important part of the Cathrix-style Mihomo
+// mixin: the proxy servers' own domains must never be answered with a fake IP,
+// otherwise dialing the upstream proxy loops back into the local TUN.
+func buildFakeIPFilter(nodes []Node) []quotedString {
+	seen := map[string]bool{}
+	out := make([]quotedString, 0, len(nodes)+6)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, quotedString(v))
+	}
+	for _, base := range []string{"localhost", "*.lan", "*.local", "+.local", "+.msftconnecttest.com", "+.msftncsi.com"} {
+		add(base)
+	}
+	for _, n := range nodes {
+		// IP literals are not resolved through fake-IP DNS; adding them is harmless but noisy.
+		if net.ParseIP(n.Host) == nil {
+			add(n.Host)
+		}
+	}
+	return out
+}
+
+func renderMihomo(device string, nodes []Node, transit *TransitPolicy) (string, error) {
 	cfg := mihomoConfig{
 		MixedPort: 7890, AllowLAN: false, Mode: "rule", LogLevel: "info", IPv6: true,
+		DNS: mihomoDNS{
+			Enable: true, IPv6: true, EnhancedMode: "fake-ip", FakeIPRange: "198.18.0.1/16",
+			FakeIPFilter:          buildFakeIPFilter(nodes),
+			DefaultNameserver:     []string{"223.5.5.5", "1.1.1.1"},
+			Nameserver:            []string{"223.5.5.5", "1.1.1.1"},
+			ProxyServerNameserver: []string{"223.5.5.5", "1.1.1.1"},
+		},
 		Proxies: make([]mihomoProxy, 0, len(nodes)),
 		Rules:   []string{"MATCH,RelayCat"},
 	}
+	landing := map[string]bool{}
+	if transit != nil {
+		for _, name := range transit.LandingNames {
+			landing[name] = true
+		}
+	}
 	names := make([]string, 0, len(nodes))
 	for _, n := range nodes {
-		cfg.Proxies = append(cfg.Proxies, mihomoProxy{
+		proxy := mihomoProxy{
 			Name: quotedString(n.Name), Type: "ss", Server: quotedString(n.Host), Port: n.Port,
 			Cipher: n.Method, Password: quotedString(n.ServerPSK + ":" + n.UserPSK), UDP: true,
-			DialerProxy: quotedString(n.EntryName),
-		})
+		}
+		if landing[n.Name] {
+			proxy.DialerProxy = quotedString(transit.Name)
+		}
+		cfg.Proxies = append(cfg.Proxies, proxy)
 		names = append(names, n.Name)
 	}
-	cfg.ProxyGroups = []mihomoGroup{{Name: "RelayCat", Type: "select", Proxies: append(names, "DIRECT")}}
+	groups := make([]mihomoGroup, 0, 2)
+	if transit != nil {
+		tg := mihomoGroup{Name: quotedString(transit.Name), Type: "select"}
+		if transit.Mode == EntryModeIncludeAll {
+			// Cathrix-style transit group: all non-landing proxies plus DIRECT,
+			// with landing nodes excluded by anchored regex to avoid a dialer loop.
+			tg.IncludeAll = true
+			tg.ExcludeFilter = quotedString(excludeFilterRegex(transit.LandingNames))
+			tg.Proxies = []quotedString{"DIRECT"}
+		} else {
+			for _, n := range transit.EntryNames {
+				tg.Proxies = append(tg.Proxies, quotedString(n))
+			}
+			tg.Proxies = append(tg.Proxies, "DIRECT")
+		}
+		groups = append(groups, tg)
+	}
+	mainProxies := make([]quotedString, 0, len(names)+1)
+	for _, n := range names {
+		mainProxies = append(mainProxies, quotedString(n))
+	}
+	mainProxies = append(mainProxies, "DIRECT")
+	groups = append(groups, mihomoGroup{Name: quotedString("RelayCat"), Type: "select", Proxies: mainProxies})
+	cfg.ProxyGroups = groups
 	body, err := yaml.Marshal(&cfg)
 	if err != nil {
 		return "", err
@@ -340,7 +520,7 @@ func renderMihomo(device string, nodes []Node) (string, error) {
 	return header + string(body), nil
 }
 
-func renderSurge(device string, nodes []Node) (string, error) {
+func renderSurge(device string, nodes []Node, transit *TransitPolicy) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# RelayCat Surge profile for %s\n", device)
 	b.WriteString("# WARNING: contains plaintext proxy credentials. Keep this file private (chmod 600).\n")
@@ -351,16 +531,36 @@ func renderSurge(device string, nodes []Node) (string, error) {
 	b.WriteString("dns-server = system, 1.1.1.1\n\n")
 	b.WriteString("[Proxy]\n")
 	names := make([]string, 0, len(nodes))
+	landing := map[string]bool{}
+	if transit != nil {
+		for _, name := range transit.LandingNames {
+			landing[name] = true
+		}
+	}
 	for _, n := range nodes {
 		names = append(names, n.Name)
 		line := fmt.Sprintf("%s = ss, %s, %d, encrypt-method=%s, password=\"%s:%s\", udp-relay=true", n.Name, surgeHost(n.Host), n.Port, n.Method, n.ServerPSK, n.UserPSK)
-		if n.EntryName != "" {
-			line += ", underlying-proxy=" + n.EntryName
+		if landing[n.Name] {
+			line += ", underlying-proxy=" + transit.Name
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')
 	}
 	b.WriteString("\n[Proxy Group]\n")
+	if transit != nil {
+		var entries []string
+		if transit.Mode == EntryModeIncludeAll {
+			for _, n := range nodes {
+				if !landing[n.Name] {
+					entries = append(entries, n.Name)
+				}
+			}
+		} else {
+			entries = append(entries, transit.EntryNames...)
+		}
+		entries = append(entries, "DIRECT")
+		fmt.Fprintf(&b, "%s = select, %s\n", transit.Name, strings.Join(entries, ", "))
+	}
 	b.WriteString("RelayCat = select, ")
 	b.WriteString(strings.Join(append(names, "DIRECT"), ", "))
 	b.WriteString("\n\n[Rule]\n")

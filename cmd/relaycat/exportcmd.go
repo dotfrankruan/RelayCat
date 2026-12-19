@@ -29,6 +29,20 @@ func (e *entryPairs) Set(v string) error {
 	return nil
 }
 
+type refList []string
+
+func (r *refList) String() string { return strings.Join(*r, ",") }
+func (r *refList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return errors.New("empty server reference")
+		}
+		*r = append(*r, part)
+	}
+	return nil
+}
+
 func readSecretLine(prompt string, stdinReader *bufio.Reader) (string, error) {
 	fmt.Fprint(os.Stderr, prompt)
 	if term.IsTerminal(int(os.Stdin.Fd())) {
@@ -66,10 +80,18 @@ func cmdExport(args []string) error {
 	outFlag := fs.String("out", "", "output file (default: ./relaycat-<device>-<format>-<timestamp>.<ext>)")
 	force := fs.Bool("force", false, "overwrite destination if it exists")
 	var entries entryPairs
-	fs.Var(&entries, "entry", "entry policy landing=entry (server IDs or names); repeatable")
+	fs.Var(&entries, "entry", "legacy shorthand landing=entry (server IDs or names); sets selected mode; repeatable")
+	transitName := fs.String("transit-name", "", "entry policy group name (default \"RelayCat Transit\")")
+	transitMode := fs.String("transit-mode", "", "entry policy mode: include_all | selected")
+	var transitLanding refList
+	var transitEntry refList
+	fs.Var(&transitLanding, "transit-landing", "landing server IDs or names for the entry policy; repeatable or comma-separated")
+	fs.Var(&transitEntry, "transit-entry", "entry candidate server IDs or names for selected mode; repeatable or comma-separated")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 	if fs.NArg() != 0 {
 		return errors.New("export takes no positional arguments")
 	}
@@ -216,33 +238,79 @@ func cmdExport(args []string) error {
 		}
 		nodes = append(nodes, export.Node{Name: name, ServerName: s.Name, Host: host, Port: s.ProxyPort, Method: s.Method, ServerPSK: s.ServerPSK, UserPSK: cred.PSK})
 	}
-	entryByID := map[string]string{}
+	landingRefs := append([]string(nil), transitLanding...)
+	entryRefs := append([]string(nil), transitEntry...)
 	for _, pair := range entries {
 		landingRef, entryRef, ok := strings.Cut(pair, "=")
 		if !ok {
 			return fmt.Errorf("invalid --entry %q (expected landing=entry)", pair)
 		}
-		landing, entry := resolveServer(strings.TrimSpace(landingRef)), resolveServer(strings.TrimSpace(entryRef))
-		if landing == nil || entry == nil {
-			return fmt.Errorf("unknown server in --entry %q", pair)
+		landingRef, entryRef = strings.TrimSpace(landingRef), strings.TrimSpace(entryRef)
+		if landingRef == "" || entryRef == "" {
+			return fmt.Errorf("invalid --entry %q (expected landing=entry)", pair)
 		}
-		if _, ok := nodeName[landing.ID]; !ok {
-			return fmt.Errorf("landing server %q is not in the exported selection", landing.Name)
-		}
-		if _, ok := nodeName[entry.ID]; !ok {
-			return fmt.Errorf("entry server %q is not in the exported selection", entry.Name)
-		}
-		if landing.ID == entry.ID {
-			return fmt.Errorf("landing server %q cannot be its own entry", landing.Name)
-		}
-		entryByID[landing.ID] = entry.ID
+		landingRefs = append(landingRefs, landingRef)
+		entryRefs = append(entryRefs, entryRef)
 	}
-	for i := range nodes {
-		if entryID, ok := entryByID[chosen[i].ID]; ok {
-			nodes[i].EntryName = nodeName[entryID]
+	policyRequested := len(landingRefs) > 0 || len(entryRefs) > 0 || setFlags["transit-name"] || setFlags["transit-mode"]
+	var transit *export.TransitPolicy
+	if policyRequested {
+		mode := strings.TrimSpace(*transitMode)
+		if mode == "" {
+			if len(entries) > 0 || len(entryRefs) > 0 {
+				mode = string(export.EntryModeSelected)
+			} else {
+				mode = string(export.EntryModeIncludeAll)
+			}
 		}
+		if mode != string(export.EntryModeIncludeAll) && mode != string(export.EntryModeSelected) {
+			return errors.New("--transit-mode must be include_all or selected")
+		}
+		if mode == string(export.EntryModeIncludeAll) && len(entryRefs) > 0 {
+			return errors.New("--transit-entry/--entry can only be used with --transit-mode selected")
+		}
+		if err := export.ValidateTransitName(*transitName); err != nil {
+			return fmt.Errorf("invalid --transit-name: %w", err)
+		}
+		resolveNames := func(refs []string, label string) ([]string, error) {
+			seen := map[string]bool{}
+			names := make([]string, 0, len(refs))
+			for _, ref := range refs {
+				srv := resolveServer(ref)
+				if srv == nil {
+					return nil, fmt.Errorf("unknown %s server %q", label, ref)
+				}
+				name, ok := nodeName[srv.ID]
+				if !ok {
+					return nil, fmt.Errorf("%s server %q is not in the exported selection", label, srv.Name)
+				}
+				if !seen[srv.ID] {
+					seen[srv.ID] = true
+					names = append(names, name)
+				}
+			}
+			return names, nil
+		}
+		landingNames, err := resolveNames(landingRefs, "landing")
+		if err != nil {
+			return err
+		}
+		if len(landingNames) == 0 {
+			return errors.New("entry policy requires at least one --transit-landing")
+		}
+		var entryNames []string
+		if mode == string(export.EntryModeSelected) {
+			entryNames, err = resolveNames(entryRefs, "entry candidate")
+			if err != nil {
+				return err
+			}
+			if len(entryNames) == 0 {
+				return errors.New("selected entry policy requires at least one --transit-entry")
+			}
+		}
+		transit = &export.TransitPolicy{Name: *transitName, Mode: export.EntryMode(mode), EntryNames: entryNames, LandingNames: landingNames}
 	}
-	res, err := export.Generate(export.Options{DeviceName: device.Name, Format: format, Nodes: nodes})
+	res, err := export.Generate(export.Options{DeviceName: device.Name, Format: format, Nodes: nodes, Transit: transit})
 	if err != nil {
 		return err
 	}
@@ -251,6 +319,9 @@ func cmdExport(args []string) error {
 		outPath = res.Filename
 	}
 	fmt.Fprintf(os.Stderr, "Device: %s (%s)\nFormat: %s\nNodes: %d (%s)\n", device.Name, device.ID, format, len(nodes), strings.Join(nodeNameList(nodes), ", "))
+	if transit != nil {
+		fmt.Fprintf(os.Stderr, "Entry policy: %s (%s; landings: %s; entries: %s)\n", transit.Name, transit.Mode, strings.Join(transit.LandingNames, ", "), strings.Join(transit.EntryNames, ", "))
+	}
 	for _, w := range res.Warnings {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
 	}

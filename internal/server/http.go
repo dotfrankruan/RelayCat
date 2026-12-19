@@ -37,7 +37,7 @@ const (
 	maxAuthBody   = 8 << 10
 	maxSmallBody  = 32 << 10
 	maxNormalBody = 128 << 10
-	maxExportBody = 64 << 10
+	maxExportBody = 256 << 10
 )
 
 // Deps are the collaborators of the HTTP server.
@@ -178,6 +178,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/credentials/{id}", s.protected(s.handleRevokeCredential))
 
 	mux.HandleFunc("POST /api/exports", s.protected(s.handleExport))
+	mux.HandleFunc("POST /api/exports/batch", s.protected(s.handleBatchExport))
 
 	mux.HandleFunc("GET /api/tasks", s.protected(s.handleListTasks))
 	mux.HandleFunc("GET /api/tasks/{id}", s.protected(s.handleGetTask))

@@ -1,13 +1,17 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +31,8 @@ import (
 	"relaycat/internal/store"
 	"relaycat/internal/tasks"
 	"relaycat/internal/vault"
+
+	"gopkg.in/yaml.v3"
 )
 
 const testVaultPassword = "correct horse battery staple"
@@ -463,52 +469,120 @@ func TestBodyLimitsAndInputValidation(t *testing.T) {
 	}
 }
 
-func TestExportEndpointConfirmScopeAndSecrets(t *testing.T) {
-	e := newTestEnv(t)
-	e.setup(testVaultPassword)
+type exportFixture struct {
+	devID, dev2ID            string
+	srvID, srv2ID            string
+	srv1PSK, srv2PSK         string
+	dev1Srv1PSK, dev1Srv2PSK string
+	dev2Srv1PSK, dev2Srv2PSK string
+}
+
+func seedExportFixtures(t *testing.T, e *testEnv) exportFixture {
+	t.Helper()
 	ctx := context.Background()
 	now := e.clock.Now().UTC()
-	// Create device through API.
 	rec := e.do(e.client, http.MethodPost, "/api/devices", map[string]any{"name": "MacBook", "type": "laptop", "notes": ""}, reqOpts{})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create device: %d %s", rec.Code, rec.Body.String())
 	}
-	devOut := decodeMap(t, rec)["device"].(map[string]any)
-	devID := devOut["id"].(string)
+	var fx exportFixture
+	fx.devID = decodeMap(t, rec)["device"].(map[string]any)["id"].(string)
+	rec = e.do(e.client, http.MethodPost, "/api/devices", map[string]any{"name": "iPhone", "type": "phone", "notes": ""}, reqOpts{})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create device 2: %d %s", rec.Code, rec.Body.String())
+	}
+	fx.dev2ID = decodeMap(t, rec)["device"].(map[string]any)["id"].(string)
 
-	srvPSK, _ := ss2022.GenerateKey(ss2022.MethodAES128)
-	userPSK, _ := ss2022.GenerateKey(ss2022.MethodAES128)
-	srvID := strings.Repeat("a", 32)
-	srv := &model.Server{
-		ID: srvID, Name: "Tokyo, Exit", Host: "203.0.113.10", PublicHost: "proxy.example.test", Port: 2200,
+	fx.srv1PSK, _ = ss2022.GenerateKey(ss2022.MethodAES128)
+	fx.srv2PSK, _ = ss2022.GenerateKey(ss2022.MethodAES128)
+	fx.dev1Srv1PSK, _ = ss2022.GenerateKey(ss2022.MethodAES128)
+	fx.dev1Srv2PSK, _ = ss2022.GenerateKey(ss2022.MethodAES128)
+	fx.dev2Srv1PSK, _ = ss2022.GenerateKey(ss2022.MethodAES128)
+	fx.dev2Srv2PSK, _ = ss2022.GenerateKey(ss2022.MethodAES128)
+	fx.srvID = strings.Repeat("a", 32)
+	fx.srv2ID = strings.Repeat("b", 32)
+	srv1 := &model.Server{
+		ID: fx.srvID, Name: "Tokyo, Exit", Host: "203.0.113.10", PublicHost: "tokyo.example.test", Port: 2200,
 		HostKey: "ssh-ed25519 AAAA", HostKeyFingerprint: "SHA256:x", RelaycatUser: "relaycat",
-		Method: ss2022.MethodAES128, ProxyPort: 18443, ServerPSK: srvPSK, Status: model.ServerStatusReady,
+		Method: ss2022.MethodAES128, ProxyPort: 18443, ServerPSK: fx.srv1PSK, Status: model.ServerStatusReady,
 		SingBoxVersion: singbox.PinnedVersion, ServiceStatus: "active", ConfigVersion: 1, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := e.store.SaveServer(ctx, srv); err != nil {
-		t.Fatal(err)
-	}
-	srv2ID := strings.Repeat("b", 32)
-	srv2PSK, _ := ss2022.GenerateKey(ss2022.MethodAES128)
-	user2PSK, _ := ss2022.GenerateKey(ss2022.MethodAES128)
 	srv2 := &model.Server{
-		ID: srv2ID, Name: "Osaka", Host: "203.0.113.11", PublicHost: "", Port: 2200,
+		ID: fx.srv2ID, Name: "Osaka", Host: "203.0.113.11", PublicHost: "", Port: 2200,
 		HostKey: "ssh-ed25519 AAAA", HostKeyFingerprint: "SHA256:x", RelaycatUser: "relaycat",
-		Method: ss2022.MethodAES128, ProxyPort: 18444, ServerPSK: srv2PSK, Status: model.ServerStatusReady,
+		Method: ss2022.MethodAES128, ProxyPort: 18444, ServerPSK: fx.srv2PSK, Status: model.ServerStatusReady,
 		SingBoxVersion: singbox.PinnedVersion, ServiceStatus: "active", ConfigVersion: 1, CreatedAt: now, UpdatedAt: now,
 	}
-	if err := e.store.SaveServer(ctx, srv2); err != nil {
-		t.Fatal(err)
+	_ = e.store.SaveServer(ctx, srv1)
+	_ = e.store.SaveServer(ctx, srv2)
+	creds := []*model.Credential{
+		{ID: strings.Repeat("1", 32), DeviceID: fx.devID, ServerID: fx.srvID, UserName: "dmacbo_111111", PSK: fx.dev1Srv1PSK, State: model.CredentialActive, CreatedAt: now, UpdatedAt: now},
+		{ID: strings.Repeat("2", 32), DeviceID: fx.devID, ServerID: fx.srv2ID, UserName: "dmacbo_222222", PSK: fx.dev1Srv2PSK, State: model.CredentialActive, CreatedAt: now, UpdatedAt: now},
+		{ID: strings.Repeat("3", 32), DeviceID: fx.dev2ID, ServerID: fx.srvID, UserName: "diphone_333333", PSK: fx.dev2Srv1PSK, State: model.CredentialActive, CreatedAt: now, UpdatedAt: now},
+		{ID: strings.Repeat("4", 32), DeviceID: fx.dev2ID, ServerID: fx.srv2ID, UserName: "diphone_444444", PSK: fx.dev2Srv2PSK, State: model.CredentialActive, CreatedAt: now, UpdatedAt: now},
 	}
-	cred1 := &model.Credential{ID: strings.Repeat("1", 32), DeviceID: devID, ServerID: srvID, UserName: "dmacbo_111111", PSK: userPSK, State: model.CredentialActive, CreatedAt: now, UpdatedAt: now}
-	cred2 := &model.Credential{ID: strings.Repeat("2", 32), DeviceID: devID, ServerID: srv2ID, UserName: "dmacbo_222222", PSK: user2PSK, State: model.CredentialActive, CreatedAt: now, UpdatedAt: now}
-	_ = e.store.SaveCredential(ctx, cred1)
-	_ = e.store.SaveCredential(ctx, cred2)
+	for _, c := range creds {
+		if err := e.store.SaveCredential(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fx
+}
 
+func (fx exportFixture) allSecrets() []string {
+	return []string{fx.srv1PSK, fx.srv2PSK, fx.dev1Srv1PSK, fx.dev1Srv2PSK, fx.dev2Srv1PSK, fx.dev2Srv2PSK}
+}
+
+type parsedMihomoExport struct {
+	DNS struct {
+		Enable       bool     `yaml:"enable"`
+		IPv6         bool     `yaml:"ipv6"`
+		EnhancedMode string   `yaml:"enhanced-mode"`
+		FakeIPRange  string   `yaml:"fake-ip-range"`
+		FakeIPFilter []string `yaml:"fake-ip-filter"`
+	} `yaml:"dns"`
+	Proxies []struct {
+		Name        string `yaml:"name"`
+		Server      string `yaml:"server"`
+		Port        int    `yaml:"port"`
+		Password    string `yaml:"password"`
+		DialerProxy string `yaml:"dialer-proxy"`
+	} `yaml:"proxies"`
+	ProxyGroups []struct {
+		Name          string   `yaml:"name"`
+		Type          string   `yaml:"type"`
+		IncludeAll    bool     `yaml:"include-all"`
+		ExcludeFilter string   `yaml:"exclude-filter"`
+		Proxies       []string `yaml:"proxies"`
+	} `yaml:"proxy-groups"`
+}
+
+func parseMihomoExport(t *testing.T, content string) parsedMihomoExport {
+	t.Helper()
+	var cfg parsedMihomoExport
+	if err := yaml.Unmarshal([]byte(content), &cfg); err != nil {
+		t.Fatalf("exported YAML invalid: %v\n%s", err, content)
+	}
+	return cfg
+}
+
+func TestExportEndpointConfirmScopeSecretsAndTransit(t *testing.T) {
+	e := newTestEnv(t)
+	e.setup(testVaultPassword)
+	ctx := context.Background()
+	fx := seedExportFixtures(t, e)
+
+	policy := func(mode, name string, landing, entries []string) map[string]any {
+		body := map[string]any{"enabled": true, "name": name, "mode": mode, "landing_server_ids": landing}
+		if entries != nil {
+			body["entry_server_ids"] = entries
+		}
+		return body
+	}
 	exportReq := func(over map[string]any) *httptest.ResponseRecorder {
 		body := map[string]any{
-			"device_id": devID, "format": "mihomo", "server_ids": []string{srvID, srv2ID},
-			"entry_policy": map[string]string{srv2ID: srvID}, "confirm": "EXPORT",
+			"device_id": fx.devID, "format": "mihomo", "server_ids": []string{fx.srvID, fx.srv2ID},
+			"entry_policy": map[string]any{"enabled": false}, "confirm": "EXPORT",
 		}
 		for k, v := range over {
 			if v == nil {
@@ -519,82 +593,499 @@ func TestExportEndpointConfirmScopeAndSecrets(t *testing.T) {
 		}
 		return e.do(e.client, http.MethodPost, "/api/exports", body, reqOpts{})
 	}
-	// Confirmation required.
-	rec = exportReq(map[string]any{"confirm": "yes"})
-	if rec.Code != 400 || errCode(decodeMap(t, rec)) != "confirmation_required" {
+
+	// Confirmation is mandatory.
+	rec := exportReq(map[string]any{"confirm": "yes"})
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "confirmation_required" {
 		t.Fatalf("unconfirmed export: %d %s", rec.Code, rec.Body.String())
 	}
-	// Valid export.
-	rec = exportReq(nil)
-	if rec.Code != 200 {
-		t.Fatalf("export status=%d body=%s", rec.Code, rec.Body.String())
+
+	// Disabled entry policy ignores unused fields, still emits DNS fake-ip-filter.
+	rec = exportReq(map[string]any{"entry_policy": map[string]any{"enabled": false, "mode": "bogus", "name": "DIRECT", "landing_server_ids": []string{"missing"}}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disabled policy export status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	out := decodeMap(t, rec)
-	content, _ := out["content"].(string)
-	if !strings.Contains(content, userPSK) || !strings.Contains(content, user2PSK) || !strings.Contains(content, "proxy.example.test") {
-		t.Fatalf("export content missing credentials/host:\n%s", content)
+	if out["entry_applied"] != false {
+		t.Fatalf("disabled policy entry_applied = %v", out["entry_applied"])
 	}
-	if !strings.Contains(content, "dialer-proxy") || !strings.Contains(content, "Tokyo Exit") {
-		t.Fatalf("entry policy not applied:\n%s", content)
+	disabledCfg := parseMihomoExport(t, out["content"].(string))
+	if !disabledCfg.DNS.Enable || !disabledCfg.DNS.IPv6 || disabledCfg.DNS.EnhancedMode != "fake-ip" || disabledCfg.DNS.FakeIPRange != "198.18.0.1/16" {
+		t.Fatalf("DNS fake-ip block wrong: %+v", disabledCfg.DNS)
 	}
-	if strings.Contains(content, "203.0.113.11") == false {
-		t.Fatal("second node missing")
+	foundHost := false
+	for _, f := range disabledCfg.DNS.FakeIPFilter {
+		if f == "tokyo.example.test" {
+			foundHost = true
+		}
+		if f == "203.0.113.11" || f == "203.0.113.10" {
+			t.Fatalf("IP literal should not be in fake-ip-filter: %v", disabledCfg.DNS.FakeIPFilter)
+		}
 	}
-	// Audit log records export without leaking PSKs.
-	auditRows, _ := e.audit.List(ctx, 50, 0)
+	if !foundHost {
+		t.Fatalf("fake-ip-filter missing proxy hostname: %v", disabledCfg.DNS.FakeIPFilter)
+	}
+	if len(disabledCfg.ProxyGroups) != 1 || disabledCfg.ProxyGroups[0].Name != "RelayCat" {
+		t.Fatalf("unexpected groups without policy: %+v", disabledCfg.ProxyGroups)
+	}
+	for _, p := range disabledCfg.Proxies {
+		if p.DialerProxy != "" {
+			t.Fatalf("unexpected dialer-proxy without policy: %+v", p)
+		}
+	}
+
+	// Selected entry mode: transit group lists the entry candidate + DIRECT;
+	// only the landing node gets dialer-proxy.
+	rec = exportReq(map[string]any{"entry_policy": policy("selected", "Transit", []string{fx.srv2ID}, []string{fx.srvID})})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("selected export status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	out = decodeMap(t, rec)
+	if out["entry_applied"] != true {
+		t.Fatalf("selected entry_applied = %v", out["entry_applied"])
+	}
+	content := out["content"].(string)
+	selCfg := parseMihomoExport(t, content)
+	if len(selCfg.Proxies) != 2 {
+		t.Fatalf("proxies = %+v", selCfg.Proxies)
+	}
+	if selCfg.Proxies[0].Name != "Tokyo Exit" || selCfg.Proxies[0].Server != "tokyo.example.test" || selCfg.Proxies[0].Password != fx.srv1PSK+":"+fx.dev1Srv1PSK || selCfg.Proxies[0].DialerProxy != "" {
+		t.Fatalf("proxy 0 = %+v", selCfg.Proxies[0])
+	}
+	if selCfg.Proxies[1].Name != "Osaka" || selCfg.Proxies[1].Server != "203.0.113.11" || selCfg.Proxies[1].Password != fx.srv2PSK+":"+fx.dev1Srv2PSK || selCfg.Proxies[1].DialerProxy != "Transit" {
+		t.Fatalf("proxy 1 = %+v", selCfg.Proxies[1])
+	}
+	if len(selCfg.ProxyGroups) != 2 {
+		t.Fatalf("proxy groups = %+v", selCfg.ProxyGroups)
+	}
+	transit := selCfg.ProxyGroups[0]
+	if transit.Name != "Transit" || transit.Type != "select" || transit.IncludeAll || transit.ExcludeFilter != "" || strings.Join(transit.Proxies, ",") != "Tokyo Exit,DIRECT" {
+		t.Fatalf("selected transit group = %+v", transit)
+	}
+	mainGroup := selCfg.ProxyGroups[1]
+	if mainGroup.Name != "RelayCat" || strings.Join(mainGroup.Proxies, ",") != "Tokyo Exit,Osaka,DIRECT" {
+		t.Fatalf("main group = %+v", mainGroup)
+	}
+
+	// Cathrix-style include_all: transit group uses include-all + anchored
+	// exclude-filter for landing nodes and offers DIRECT; default name works.
+	rec = exportReq(map[string]any{"entry_policy": policy("include_all", "Canada Transit", []string{fx.srv2ID}, nil)})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("include_all export status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	out = decodeMap(t, rec)
+	if out["entry_applied"] != true {
+		t.Fatalf("include_all entry_applied = %v", out["entry_applied"])
+	}
+	content = out["content"].(string)
+	incCfg := parseMihomoExport(t, content)
+	transit = incCfg.ProxyGroups[0]
+	if transit.Name != "Canada Transit" || !transit.IncludeAll || transit.ExcludeFilter == "" || strings.Join(transit.Proxies, ",") != "DIRECT" {
+		t.Fatalf("include_all transit group = %+v", transit)
+	}
+	re, err := regexp.Compile(transit.ExcludeFilter)
+	if err != nil {
+		t.Fatalf("exclude-filter is not valid regexp: %v", err)
+	}
+	if !re.MatchString("Osaka") || re.MatchString("Tokyo Exit") || re.MatchString("Osaka 2") {
+		t.Fatalf("exclude-filter %q did not match landing names exactly", transit.ExcludeFilter)
+	}
+	if !strings.Contains(content, "include-all: true") || !strings.Contains(content, "dialer-proxy: \"Canada Transit\"") {
+		t.Fatalf("include_all YAML missing expected fields:\n%s", content)
+	}
+	rec = exportReq(map[string]any{"entry_policy": map[string]any{"enabled": true, "mode": "include_all", "landing_server_ids": []string{fx.srv2ID}}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default transit name export status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	defCfg := parseMihomoExport(t, decodeMap(t, rec)["content"].(string))
+	if len(defCfg.ProxyGroups) != 2 || defCfg.ProxyGroups[0].Name != "RelayCat Transit" {
+		t.Fatalf("default transit group = %+v", defCfg.ProxyGroups)
+	}
+
+	// Audit records the single export without any PSK.
+	auditRows, _ := e.audit.List(ctx, 100, 0)
 	auditJSON, _ := json.Marshal(auditRows)
 	if !strings.Contains(string(auditJSON), "config.export") {
-		t.Fatal("export not audited")
+		t.Fatal("single export not audited")
 	}
-	if strings.Contains(string(auditJSON), srvPSK) || strings.Contains(string(auditJSON), userPSK) || strings.Contains(string(auditJSON), user2PSK) {
-		t.Fatal("audit log leaked export secrets")
+	for _, secret := range fx.allSecrets() {
+		if strings.Contains(string(auditJSON), secret) {
+			t.Fatal("audit log leaked export secrets")
+		}
 	}
-	// Scope: server without an active grant for the device is refused.
-	srv3 := *srv2
-	srv3.ID = strings.Repeat("e", 32)
-	srv3.Name = "Unauthorized"
-	_ = e.store.SaveServer(ctx, &srv3)
-	rec = exportReq(map[string]any{"server_ids": []string{srv3.ID}, "entry_policy": map[string]string{}})
-	if rec.Code != http.StatusForbidden {
+
+	// Scope: an active server without a grant for this device is refused.
+	now := e.clock.Now().UTC()
+	srv3 := &model.Server{
+		ID: strings.Repeat("e", 32), Name: "Unauthorized", Host: "203.0.113.12", Port: 2200,
+		HostKey: "ssh-ed25519 AAAA", HostKeyFingerprint: "SHA256:x", RelaycatUser: "relaycat",
+		Method: ss2022.MethodAES128, ProxyPort: 18445, ServerPSK: fx.srv1PSK, Status: model.ServerStatusReady,
+		SingBoxVersion: singbox.PinnedVersion, ServiceStatus: "active", ConfigVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	_ = e.store.SaveServer(ctx, srv3)
+	rec = exportReq(map[string]any{"server_ids": []string{srv3.ID}, "entry_policy": map[string]any{"enabled": false}})
+	if rec.Code != http.StatusForbidden || errCode(decodeMap(t, rec)) != "not_authorized" {
 		t.Fatalf("unauthorized server export status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	// Invalid entry policy: self reference.
-	rec = exportReq(map[string]any{"entry_policy": map[string]string{srvID: srvID}})
-	if rec.Code != 400 {
-		t.Fatalf("self entry policy accepted: %d", rec.Code)
+
+	// Invalid entry policies are rejected with a stable error code.
+	badPolicies := []map[string]any{
+		policy("selected", "Transit", []string{fx.srv2ID}, []string{fx.srv2ID}),
+		policy("selected", "Transit", []string{fx.srv2ID}, []string{srv3.ID}),
+		policy("selected", "Transit", []string{fx.srv2ID}, nil),
+		policy("include_all", "Transit", []string{fx.srvID, fx.srv2ID}, nil),
+		policy("include_all", "RelayCat", []string{fx.srv2ID}, nil),
+		policy("include_all", "DIRECT", []string{fx.srv2ID}, nil),
+		policy("relay", "Transit", []string{fx.srv2ID}, []string{fx.srvID}),
+		map[string]any{"enabled": true, "name": "Transit", "mode": "selected"},
+		policy("include_all", "Transit", []string{fx.srv2ID, fx.srv2ID}, nil),
+		policy("include_all", "Osaka", []string{fx.srv2ID}, nil), // name collides with exported node name
+		policy("include_all", "Bad, Name", []string{fx.srv2ID}, nil),
 	}
-	// Invalid entry policy: entry not selected.
-	rec = exportReq(map[string]any{"server_ids": []string{srv2ID}, "entry_policy": map[string]string{srv2ID: srvID}})
-	if rec.Code != 400 {
-		t.Fatalf("entry outside selection accepted: %d", rec.Code)
+	for i, bp := range badPolicies {
+		rec = exportReq(map[string]any{"entry_policy": bp})
+		if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_entry_policy" {
+			t.Fatalf("bad entry policy %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
 	}
-	// Empty server list rejected (never default-export all nodes).
-	rec = exportReq(map[string]any{"server_ids": []string{}, "entry_policy": map[string]string{}})
-	if rec.Code != 400 {
-		t.Fatalf("empty server list accepted: %d", rec.Code)
+	// Single export is strict: policy IDs outside the selected servers fail.
+	rec = exportReq(map[string]any{"server_ids": []string{fx.srvID}, "entry_policy": policy("selected", "Transit", []string{fx.srv2ID}, []string{fx.srvID})})
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_entry_policy" {
+		t.Fatalf("landing outside selection status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	// SIP002 export parse.
-	rec = exportReq(map[string]any{"format": "sip002", "server_ids": []string{srvID}, "entry_policy": map[string]string{}})
-	if rec.Code != 200 {
+	rec = exportReq(map[string]any{"server_ids": []string{fx.srvID}, "entry_policy": policy("selected", "Transit", []string{fx.srvID}, []string{fx.srv2ID})})
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_entry_policy" {
+		t.Fatalf("entry outside selection status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Server scope and input validation.
+	rec = exportReq(map[string]any{"server_ids": []string{}})
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_servers" {
+		t.Fatalf("empty server list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = exportReq(map[string]any{"server_ids": []string{fx.srvID, fx.srvID}})
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_servers" {
+		t.Fatalf("duplicate server list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = exportReq(map[string]any{"format": "subconverter"})
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_format" {
+		t.Fatalf("invalid format status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Non-chain formats ignore an enabled policy with a warning instead of
+	// failing on policy-only fields.
+	rec = exportReq(map[string]any{"format": "sip002", "server_ids": []string{fx.srvID}, "entry_policy": policy("selected", "Transit", []string{fx.srv2ID}, []string{fx.srvID})})
+	if rec.Code != http.StatusOK {
 		t.Fatalf("sip002 export status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	uri := strings.TrimSpace(decodeMap(t, rec)["content"].(string))
+	out = decodeMap(t, rec)
+	if out["entry_applied"] != false {
+		t.Fatalf("sip002 entry_applied = %v", out["entry_applied"])
+	}
+	warnings, _ := json.Marshal(out["warnings"])
+	if !strings.Contains(string(warnings), "入口策略") {
+		t.Fatalf("sip002 missing entry policy warning: %s", warnings)
+	}
+	uri := strings.TrimSpace(out["content"].(string))
 	parsed, err := export.ParseSSURI(uri)
-	if err != nil || parsed.Encoding != "sip022" || parsed.Method != ss2022.MethodAES128 {
+	if err != nil || parsed.Encoding != "sip022" || parsed.Method != ss2022.MethodAES128 || parsed.Password != fx.srv1PSK+":"+fx.dev1Srv1PSK {
 		t.Fatalf("exported SIP022 URI invalid: %+v, %v", parsed, err)
 	}
+	rec = exportReq(map[string]any{"format": "shadowrocket", "server_ids": []string{fx.srvID}, "entry_policy": policy("include_all", "Transit", []string{fx.srv2ID}, nil)})
+	if rec.Code != http.StatusOK || decodeMap(t, rec)["entry_applied"] != false {
+		t.Fatalf("shadowrocket export status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	srParsed, err := export.ParseSSURI(strings.TrimSpace(decodeMap(t, rec)["content"].(string)))
+	if err != nil || srParsed.Encoding != "shadowrocket-base64" || srParsed.Password != fx.srv1PSK+":"+fx.dev1Srv1PSK {
+		t.Fatalf("exported Shadowrocket URI invalid: %+v, %v", srParsed, err)
+	}
+
 	// Disabled device cannot export.
-	dev, _ := e.store.GetDevice(ctx, devID)
+	dev, _ := e.store.GetDevice(ctx, fx.devID)
 	dev.Status = model.DeviceStatusDisabled
 	_ = e.store.SaveDevice(ctx, dev)
-	rec = exportReq(map[string]any{"entry_policy": map[string]string{}})
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("disabled device export status=%d", rec.Code)
+	rec = exportReq(nil)
+	if rec.Code != http.StatusConflict || errCode(decodeMap(t, rec)) != "device_inactive" {
+		t.Fatalf("disabled device export status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	// Invalid format.
-	rec = exportReq(map[string]any{"format": "subconverter"})
-	if rec.Code != 400 {
-		t.Fatalf("invalid format accepted: %d", rec.Code)
+}
+
+func TestBatchExportZipAndEntryPolicy(t *testing.T) {
+	e := newTestEnv(t)
+	e.setup(testVaultPassword)
+	ctx := context.Background()
+	fx := seedExportFixtures(t, e)
+
+	batchReq := func(items []map[string]any, policy map[string]any, confirm string) *httptest.ResponseRecorder {
+		body := map[string]any{"items": items}
+		if policy != nil {
+			body["entry_policy"] = policy
+		}
+		if confirm != "" {
+			body["confirm"] = confirm
+		}
+		return e.do(e.client, http.MethodPost, "/api/exports/batch", body, reqOpts{})
+	}
+	item := func(deviceID, format string, serverIDs ...string) map[string]any {
+		if serverIDs == nil {
+			serverIDs = []string{}
+		}
+		return map[string]any{"device_id": deviceID, "format": format, "server_ids": serverIDs}
+	}
+	mihomoItem := func(deviceID string) map[string]any {
+		return item(deviceID, "mihomo", fx.srvID, fx.srv2ID)
+	}
+	includeAll := map[string]any{"enabled": true, "name": "RelayCat Transit", "mode": "include_all", "landing_server_ids": []string{fx.srv2ID}}
+
+	// Confirmation, item count, duplicates, formats and server scope.
+	rec := batchReq([]map[string]any{mihomoItem(fx.devID)}, nil, "yes")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "confirmation_required" {
+		t.Fatalf("unconfirmed batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq(nil, nil, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_items" {
+		t.Fatalf("empty batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	tooMany := make([]map[string]any, 33)
+	for i := range tooMany {
+		tooMany[i] = mihomoItem(fx.devID)
+	}
+	rec = batchReq(tooMany, nil, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_items" {
+		t.Fatalf("oversized batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq([]map[string]any{{"device_id": "", "format": "mihomo", "server_ids": []string{fx.srvID}}}, nil, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_items" {
+		t.Fatalf("missing device ID batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq([]map[string]any{item(fx.devID, "subconverter", fx.srvID)}, nil, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_format" {
+		t.Fatalf("invalid format batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq([]map[string]any{item(fx.devID, "mihomo")}, nil, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_servers" {
+		t.Fatalf("empty servers batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq([]map[string]any{mihomoItem(fx.devID), mihomoItem(fx.devID)}, nil, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "duplicate_export_item" {
+		t.Fatalf("duplicate device+format batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq([]map[string]any{mihomoItem(fx.devID), item(fx.devID, "surge", fx.srvID)}, nil, "EXPORT")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same device different format should succeed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Full batch: multiple devices, multiple formats (including non-chain).
+	items := []map[string]any{
+		mihomoItem(fx.devID),
+		item(fx.devID, "surge", fx.srvID, fx.srv2ID),
+		mihomoItem(fx.dev2ID),
+		item(fx.dev2ID, "sip002", fx.srvID),
+		item(fx.dev2ID, "shadowrocket", fx.srvID),
+	}
+	rec = batchReq(items, includeAll, "EXPORT")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch export status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	out := decodeMap(t, rec)
+	zipName, _ := out["filename"].(string)
+	if !strings.HasPrefix(zipName, "relaycat-batch-") || !strings.HasSuffix(zipName, ".zip") || out["content_type"] != "application/zip" {
+		t.Fatalf("batch envelope wrong: %+v", out)
+	}
+	raw, err := base64.StdEncoding.DecodeString(out["content_base64"].(string))
+	if err != nil {
+		t.Fatalf("invalid base64 zip: %v", err)
+	}
+	if int(out["size"].(float64)) != len(raw) {
+		t.Fatalf("batch size metadata = %v, raw len=%d", out["size"], len(raw))
+	}
+	files, _ := out["files"].([]any)
+	if len(files) != len(items) {
+		t.Fatalf("batch files metadata = %d, want %d", len(files), len(items))
+	}
+	metaByFilename := map[string]map[string]any{}
+	for _, rawFile := range files {
+		fm := rawFile.(map[string]any)
+		name := fm["filename"].(string)
+		if _, dup := metaByFilename[name]; dup {
+			t.Fatalf("duplicate archive filename %q", name)
+		}
+		metaByFilename[name] = fm
+	}
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatalf("invalid zip archive: %v", err)
+	}
+	if len(zr.File) != len(items) {
+		t.Fatalf("zip entries = %d, want %d", len(zr.File), len(items))
+	}
+	seenNames := map[string]bool{}
+	for _, zf := range zr.File {
+		if zf.Mode().Perm() != 0o600 {
+			t.Fatalf("zip entry %s mode = %v, want 0600", zf.Name, zf.Mode().Perm())
+		}
+		if seenNames[zf.Name] {
+			t.Fatalf("duplicate zip entry %q", zf.Name)
+		}
+		seenNames[zf.Name] = true
+		meta, ok := metaByFilename[zf.Name]
+		if !ok {
+			t.Fatalf("zip entry %q missing metadata", zf.Name)
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		content := string(data)
+		format := meta["format"].(string)
+		deviceID := meta["device_id"].(string)
+		switch format {
+		case "mihomo":
+			cfg := parseMihomoExport(t, content)
+			if !cfg.DNS.Enable || cfg.DNS.EnhancedMode != "fake-ip" {
+				t.Fatalf("batch mihomo entry missing fake-ip DNS: %+v", cfg.DNS)
+			}
+			found := false
+			for _, f := range cfg.DNS.FakeIPFilter {
+				if f == "tokyo.example.test" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("batch mihomo entry missing fake-ip-filter host: %v", cfg.DNS.FakeIPFilter)
+			}
+			if meta["entry_applied"] != true || len(cfg.ProxyGroups) != 2 || !cfg.ProxyGroups[0].IncludeAll || cfg.ProxyGroups[0].Name != "RelayCat Transit" || cfg.ProxyGroups[0].ExcludeFilter == "" {
+				t.Fatalf("batch mihomo entry policy wrong: meta=%v groups=%+v", meta, cfg.ProxyGroups)
+			}
+			if !strings.Contains(content, "dialer-proxy: \"RelayCat Transit\"") {
+				t.Fatalf("batch mihomo entry missing dialer-proxy")
+			}
+			if deviceID == fx.devID {
+				if cfg.Proxies[0].Password != fx.srv1PSK+":"+fx.dev1Srv1PSK || cfg.Proxies[1].Password != fx.srv2PSK+":"+fx.dev1Srv2PSK {
+					t.Fatalf("MacBook batch credentials wrong: %+v", cfg.Proxies)
+				}
+				if strings.Contains(content, fx.dev2Srv1PSK) || strings.Contains(content, fx.dev2Srv2PSK) {
+					t.Fatal("MacBook batch file leaked iPhone credentials")
+				}
+			} else if deviceID == fx.dev2ID {
+				if cfg.Proxies[0].Password != fx.srv1PSK+":"+fx.dev2Srv1PSK || cfg.Proxies[1].Password != fx.srv2PSK+":"+fx.dev2Srv2PSK {
+					t.Fatalf("iPhone batch credentials wrong: %+v", cfg.Proxies)
+				}
+				if strings.Contains(content, fx.dev1Srv1PSK) || strings.Contains(content, fx.dev1Srv2PSK) {
+					t.Fatal("iPhone batch file leaked MacBook credentials")
+				}
+			} else {
+				t.Fatalf("unexpected device ID %q", deviceID)
+			}
+		case "surge":
+			if meta["entry_applied"] != true || !strings.Contains(content, "RelayCat Transit = select, Tokyo Exit, DIRECT") || !strings.Contains(content, "underlying-proxy=RelayCat Transit") {
+				t.Fatalf("batch surge entry policy wrong: meta=%v\n%s", meta, content)
+			}
+			if !strings.Contains(content, "Tokyo Exit = ss, tokyo.example.test, 18443, encrypt-method=2022-blake3-aes-128-gcm, password=\""+fx.srv1PSK+":"+fx.dev1Srv1PSK+"\"") {
+				t.Fatalf("batch surge credentials wrong:\n%s", content)
+			}
+		case "sip002":
+			if meta["entry_applied"] != false {
+				t.Fatalf("sip002 entry_applied = %v", meta["entry_applied"])
+			}
+			warnings, _ := json.Marshal(meta["warnings"])
+			if !strings.Contains(string(warnings), "入口策略") {
+				t.Fatalf("sip002 batch missing entry policy warning: %s", warnings)
+			}
+			parsed, err := export.ParseSSURI(strings.TrimSpace(content))
+			if err != nil || parsed.Encoding != "sip022" || parsed.Password != fx.srv1PSK+":"+fx.dev2Srv1PSK {
+				t.Fatalf("batch sip002 URI invalid: %+v, %v", parsed, err)
+			}
+		case "shadowrocket":
+			if meta["entry_applied"] != false {
+				t.Fatalf("shadowrocket entry_applied = %v", meta["entry_applied"])
+			}
+			parsed, err := export.ParseSSURI(strings.TrimSpace(content))
+			if err != nil || parsed.Encoding != "shadowrocket-base64" || parsed.Password != fx.srv1PSK+":"+fx.dev2Srv1PSK {
+				t.Fatalf("batch shadowrocket URI invalid: %+v, %v", parsed, err)
+			}
+		default:
+			t.Fatalf("unexpected batch format %q", format)
+		}
+	}
+
+	// Selected policy across a batch where both devices own both servers.
+	selected := map[string]any{"enabled": true, "name": "Entry Policy", "mode": "selected", "landing_server_ids": []string{fx.srv2ID}, "entry_server_ids": []string{fx.srvID}}
+	rec = batchReq([]map[string]any{mihomoItem(fx.devID), mihomoItem(fx.dev2ID)}, selected, "EXPORT")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("selected batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	raw, err = base64.StdEncoding.DecodeString(decodeMap(t, rec)["content_base64"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zr, err = zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zr.File) != 2 {
+		t.Fatalf("selected batch zip entries = %d", len(zr.File))
+	}
+	for _, zf := range zr.File {
+		rc, _ := zf.Open()
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		cfg := parseMihomoExport(t, string(data))
+		if len(cfg.ProxyGroups) != 2 || cfg.ProxyGroups[0].Name != "Entry Policy" || strings.Join(cfg.ProxyGroups[0].Proxies, ",") != "Tokyo Exit,DIRECT" || cfg.Proxies[1].DialerProxy != "Entry Policy" {
+			t.Fatalf("selected batch %s policy wrong: groups=%+v proxies=%+v", zf.Name, cfg.ProxyGroups, cfg.Proxies)
+		}
+	}
+
+	// Per-device intersection failure: iPhone selects only the landing node,
+	// so the selected policy has no entry candidate for that file.
+	rec = batchReq([]map[string]any{mihomoItem(fx.devID), item(fx.dev2ID, "mihomo", fx.srv2ID)}, selected, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_entry_policy" || !strings.Contains(rec.Body.String(), "iPhone") {
+		t.Fatalf("per-device entry intersection status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// include_all with every node of one device as landing fails.
+	rec = batchReq([]map[string]any{mihomoItem(fx.devID), item(fx.dev2ID, "mihomo", fx.srv2ID)}, includeAll, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_entry_policy" {
+		t.Fatalf("per-device include_all all-landing status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Policy IDs must come from chain-capable items' selected servers.
+	rec = batchReq([]map[string]any{item(fx.devID, "sip002", fx.srvID)}, includeAll, "EXPORT")
+	if rec.Code != http.StatusOK || decodeMap(t, rec)["files"].([]any)[0].(map[string]any)["entry_applied"] != false {
+		t.Fatalf("non-chain-only batch should ignore policy: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = batchReq([]map[string]any{item(fx.devID, "mihomo", fx.srvID)}, includeAll, "EXPORT")
+	if rec.Code != http.StatusBadRequest || errCode(decodeMap(t, rec)) != "invalid_entry_policy" {
+		t.Fatalf("policy landing outside chain server union status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Unauthorized server scope remains enforced per device.
+	rec = batchReq([]map[string]any{item(fx.dev2ID, "mihomo", fx.srvID)}, nil, "EXPORT")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorized dev2 server batch status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	now := e.clock.Now().UTC()
+	srv3 := &model.Server{
+		ID: strings.Repeat("f", 32), Name: "NoGrant", Host: "203.0.113.13", Port: 2200,
+		HostKey: "ssh-ed25519 AAAA", HostKeyFingerprint: "SHA256:x", RelaycatUser: "relaycat",
+		Method: ss2022.MethodAES128, ProxyPort: 18446, ServerPSK: fx.srv1PSK, Status: model.ServerStatusReady,
+		SingBoxVersion: singbox.PinnedVersion, ServiceStatus: "active", ConfigVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	_ = e.store.SaveServer(ctx, srv3)
+	rec = batchReq([]map[string]any{item(fx.devID, "mihomo", srv3.ID)}, nil, "EXPORT")
+	if rec.Code != http.StatusForbidden || errCode(decodeMap(t, rec)) != "not_authorized" {
+		t.Fatalf("unauthorized batch server status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Batch audit event exists without leaking any secret.
+	rows, _ := e.audit.List(ctx, 100, 0)
+	auditJSON, _ := json.Marshal(rows)
+	if !strings.Contains(string(auditJSON), "config.export.batch") {
+		t.Fatal("batch export not audited")
+	}
+	for _, secret := range fx.allSecrets() {
+		if strings.Contains(string(auditJSON), secret) {
+			t.Fatal("audit log leaked batch secrets")
+		}
 	}
 }
 

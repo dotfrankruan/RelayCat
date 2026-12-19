@@ -1,9 +1,14 @@
 package server
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -405,13 +410,317 @@ func (s *Server) handleRevokeCredential(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusAccepted, map[string]any{"task": task})
 }
 
+type exportPolicyRequest struct {
+	Enabled          bool     `json:"enabled"`
+	Name             string   `json:"name"`
+	Mode             string   `json:"mode"`
+	EntryServerIDs   []string `json:"entry_server_ids"`
+	LandingServerIDs []string `json:"landing_server_ids"`
+}
+
+type exportItemRequest struct {
+	DeviceID  string   `json:"device_id"`
+	Format    string   `json:"format"`
+	ServerIDs []string `json:"server_ids"`
+}
+
+type exportReqError struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *exportReqError) Error() string { return e.message }
+
+func newExportErr(status int, code, message string) *exportReqError {
+	return &exportReqError{status: status, code: code, message: message}
+}
+
+func chainExportFormat(f export.Format) bool {
+	return f == export.FormatMihomo || f == export.FormatSurge
+}
+
+func normalizeExportPolicyMode(raw string) (export.EntryMode, *exportReqError) {
+	switch export.EntryMode(strings.TrimSpace(raw)) {
+	case "", export.EntryModeIncludeAll:
+		return export.EntryModeIncludeAll, nil
+	case export.EntryModeSelected:
+		return export.EntryModeSelected, nil
+	default:
+		return "", newExportErr(http.StatusBadRequest, "invalid_entry_policy", "入口策略模式必须为 include_all（Cathrix 风格）或 selected（指定入口节点）")
+	}
+}
+
+// validatePolicyIDList trims, rejects duplicates, and optionally checks server
+// IDs against an allowed set. Order is preserved.
+func validatePolicyIDList(raw []string, label string, allowed map[string]bool) ([]string, *exportReqError) {
+	if len(raw) > 64 {
+		return nil, newExportErr(http.StatusBadRequest, "invalid_entry_policy", label+"数量过多")
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		id := strings.TrimSpace(r)
+		if id == "" {
+			return nil, newExportErr(http.StatusBadRequest, "invalid_entry_policy", label+" ID 不能为空")
+		}
+		if seen[id] {
+			return nil, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "入口策略包含重复的"+label)
+		}
+		if allowed != nil && !allowed[id] {
+			return nil, newExportErr(http.StatusBadRequest, "invalid_entry_policy", label+"必须来自本次可应用入口策略的已选服务器")
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func validateExportServerIDs(raw []string) ([]string, *exportReqError) {
+	if len(raw) > 64 {
+		return nil, newExportErr(http.StatusBadRequest, "invalid_servers", "服务器数量过多（最多 64 台）")
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		id := strings.TrimSpace(r)
+		if id == "" {
+			return nil, newExportErr(http.StatusBadRequest, "invalid_servers", "服务器 ID 不能为空")
+		}
+		if seen[id] {
+			return nil, newExportErr(http.StatusBadRequest, "invalid_servers", "服务器列表包含重复项")
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, newExportErr(http.StatusBadRequest, "invalid_servers", "请选择至少一台、最多 64 台已授权服务器")
+	}
+	return out, nil
+}
+
+// validatePolicyAgainstServers validates an enabled entry policy against the
+// union of servers to which it can apply. Disabled policies ignore all fields.
+func validatePolicyAgainstServers(policy *exportPolicyRequest, allowed map[string]bool) *exportReqError {
+	if policy == nil || !policy.Enabled {
+		return nil
+	}
+	mode, perr := normalizeExportPolicyMode(policy.Mode)
+	if perr != nil {
+		return perr
+	}
+	if err := export.ValidateTransitName(policy.Name); err != nil {
+		return newExportErr(http.StatusBadRequest, "invalid_entry_policy", "入口策略无效："+err.Error())
+	}
+	landing, perr := validatePolicyIDList(policy.LandingServerIDs, "落地节点", allowed)
+	if perr != nil {
+		return perr
+	}
+	if len(landing) == 0 {
+		return newExportErr(http.StatusBadRequest, "invalid_entry_policy", "启用入口策略时至少需要选择一个落地节点")
+	}
+	if mode == export.EntryModeSelected {
+		entries, perr := validatePolicyIDList(policy.EntryServerIDs, "入口候选节点", allowed)
+		if perr != nil {
+			return perr
+		}
+		if len(entries) == 0 {
+			return newExportErr(http.StatusBadRequest, "invalid_entry_policy", "selected 入口策略至少需要选择一个入口候选节点")
+		}
+		landingSet := make(map[string]bool, len(landing))
+		for _, id := range landing {
+			landingSet[id] = true
+		}
+		for _, id := range entries {
+			if landingSet[id] {
+				return newExportErr(http.StatusBadRequest, "invalid_entry_policy", "落地节点不能同时作为入口候选（会形成代理环）")
+			}
+		}
+	}
+	return nil
+}
+
+func policyAuditSummary(policy *exportPolicyRequest) map[string]any {
+	if policy == nil || !policy.Enabled {
+		return map[string]any{"enabled": false}
+	}
+	mode := policy.Mode
+	if mode == "" {
+		mode = string(export.EntryModeIncludeAll)
+	}
+	name := strings.TrimSpace(policy.Name)
+	if name == "" {
+		name = export.DefaultTransitName
+	}
+	return map[string]any{
+		"enabled": true, "name": name, "mode": mode,
+		"landing_count": len(policy.LandingServerIDs), "entry_count": len(policy.EntryServerIDs),
+	}
+}
+
+// buildDeviceExport resolves one device's authorized credentials and exported
+// nodes, then applies the transit/entry policy restricted to this item's
+// servers. In strict mode (single export) every policy server ID must be part
+// of serverIDs; in batch mode policy sets are intersected per device.
+func (s *Server) buildDeviceExport(ctx context.Context, deviceID string, format export.Format, serverIDs []string, policy *exportPolicyRequest, strict bool) (export.Result, *model.Device, bool, *exportReqError) {
+	if !export.ValidFormat(format) {
+		return export.Result{}, nil, false, newExportErr(http.StatusBadRequest, "invalid_format", "不支持的导出格式")
+	}
+	device, err := s.Store.GetDevice(ctx, deviceID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			return export.Result{}, nil, false, newExportErr(http.StatusNotFound, "device_not_found", "设备不存在")
+		}
+		return export.Result{}, nil, false, newExportErr(http.StatusInternalServerError, "load_failed", "无法读取设备")
+	}
+	if device.Status != model.DeviceStatusActive {
+		return export.Result{}, device, false, newExportErr(http.StatusConflict, "device_inactive", "只有启用中的设备可以导出配置")
+	}
+	ids, perr := validateExportServerIDs(serverIDs)
+	if perr != nil {
+		return export.Result{}, device, false, perr
+	}
+	selectedSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		selectedSet[id] = true
+	}
+	creds, err := s.Store.ListCredentials(ctx)
+	if err != nil {
+		return export.Result{}, device, false, newExportErr(http.StatusInternalServerError, "load_failed", "无法读取授权信息")
+	}
+	credByServer := map[string]model.Credential{}
+	for _, c := range creds {
+		if c.DeviceID == device.ID && c.State == model.CredentialActive {
+			if _, exists := credByServer[c.ServerID]; !exists {
+				credByServer[c.ServerID] = c
+			}
+		}
+	}
+	usedNames := map[string]bool{}
+	serverName := map[string]string{}
+	nodes := make([]export.Node, 0, len(ids))
+	for _, sid := range ids {
+		srv, err := s.Store.GetServer(ctx, sid)
+		if err != nil {
+			if errors.Is(err, database.ErrNotFound) {
+				return export.Result{}, device, false, newExportErr(http.StatusNotFound, "server_not_found", "所选服务器不存在")
+			}
+			return export.Result{}, device, false, newExportErr(http.StatusInternalServerError, "load_failed", "无法读取服务器")
+		}
+		if srv.Status != model.ServerStatusReady {
+			return export.Result{}, device, false, newExportErr(http.StatusConflict, "server_not_ready", "服务器 "+srv.Name+" 尚未完成部署")
+		}
+		cred, ok := credByServer[sid]
+		if !ok {
+			return export.Result{}, device, false, newExportErr(http.StatusForbidden, "not_authorized", "设备 "+device.Name+" 没有服务器 "+srv.Name+" 的有效授权")
+		}
+		name := export.MakeUniqueName(srv.Name, usedNames)
+		serverName[sid] = name
+		host := srv.PublicHost
+		if host == "" {
+			host = srv.Host
+		}
+		nodes = append(nodes, export.Node{
+			Name: name, ServerName: srv.Name, Host: host, Port: srv.ProxyPort,
+			Method: srv.Method, ServerPSK: srv.ServerPSK, UserPSK: cred.PSK,
+		})
+	}
+	if policy != nil && policy.Enabled && chainExportFormat(format) {
+		mode, perr := normalizeExportPolicyMode(policy.Mode)
+		if perr != nil {
+			return export.Result{}, device, false, perr
+		}
+		landingReq, perr := validatePolicyIDList(policy.LandingServerIDs, "落地节点", nil)
+		if perr != nil {
+			return export.Result{}, device, false, perr
+		}
+		if len(landingReq) == 0 {
+			return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "启用入口策略时至少需要选择一个落地节点")
+		}
+		var entryReq []string
+		if mode == export.EntryModeSelected {
+			entryReq, perr = validatePolicyIDList(policy.EntryServerIDs, "入口候选节点", nil)
+			if perr != nil {
+				return export.Result{}, device, false, perr
+			}
+			if len(entryReq) == 0 {
+				return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "selected 入口策略至少需要选择一个入口候选节点")
+			}
+		}
+		if strict {
+			for _, id := range landingReq {
+				if !selectedSet[id] {
+					return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "落地节点必须是本次导出的服务器")
+				}
+			}
+			if mode == export.EntryModeSelected {
+				for _, id := range entryReq {
+					if !selectedSet[id] {
+						return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "入口候选节点必须是本次导出的服务器")
+					}
+				}
+			}
+		}
+		landingReqSet := make(map[string]bool, len(landingReq))
+		for _, id := range landingReq {
+			landingReqSet[id] = true
+		}
+		entryReqSet := make(map[string]bool, len(entryReq))
+		for _, id := range entryReq {
+			if landingReqSet[id] {
+				return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "落地节点不能同时作为入口候选（会形成代理环）")
+			}
+			entryReqSet[id] = true
+		}
+		var landingNames, entryNames []string
+		for _, sid := range ids {
+			if landingReqSet[sid] {
+				landingNames = append(landingNames, serverName[sid])
+			}
+			if mode == export.EntryModeSelected && entryReqSet[sid] {
+				entryNames = append(entryNames, serverName[sid])
+			}
+		}
+		var transit *export.TransitPolicy
+		if len(landingNames) > 0 {
+			if mode == export.EntryModeSelected && len(entryNames) == 0 {
+				return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "设备 "+device.Name+" 的落地节点没有可用的入口候选节点（需同样存在于本次导出且已授权）")
+			}
+			if mode == export.EntryModeIncludeAll && len(landingNames) >= len(nodes) {
+				return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "invalid_entry_policy", "设备 "+device.Name+" 的 include_all 入口策略至少需要一个非落地节点作为入口候选")
+			}
+			transit = &export.TransitPolicy{Name: policy.Name, Mode: mode, EntryNames: entryNames, LandingNames: landingNames}
+		}
+		res, gerr := export.Generate(export.Options{DeviceName: device.Name, Format: format, Nodes: nodes, Transit: transit, Now: s.now()})
+		if gerr != nil {
+			code := "export_failed"
+			if transit != nil {
+				code = "invalid_entry_policy"
+			}
+			return export.Result{}, device, false, newExportErr(http.StatusBadRequest, code, gerr.Error())
+		}
+		if transit == nil {
+			res.Warnings = append(res.Warnings, "设备「"+device.Name+"」的已选节点不包含入口策略的落地节点，未应用入口策略。")
+		}
+		return res, device, transit != nil, nil
+	}
+	res, gerr := export.Generate(export.Options{DeviceName: device.Name, Format: format, Nodes: nodes, Now: s.now()})
+	if gerr != nil {
+		return export.Result{}, device, false, newExportErr(http.StatusBadRequest, "export_failed", gerr.Error())
+	}
+	if policy != nil && policy.Enabled {
+		res.Warnings = append(res.Warnings, "SIP002 / Shadowrocket 分享链接不包含入口策略（dialer-proxy / underlying-proxy）信息，已忽略入口策略配置。")
+	}
+	return res, device, false, nil
+}
+
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request, _ *auth.Session, _ string) {
 	var req struct {
-		DeviceID    string            `json:"device_id"`
-		Format      string            `json:"format"`
-		ServerIDs   []string          `json:"server_ids"`
-		EntryPolicy map[string]string `json:"entry_policy"`
-		Confirm     string            `json:"confirm"`
+		DeviceID    string               `json:"device_id"`
+		Format      string               `json:"format"`
+		ServerIDs   []string             `json:"server_ids"`
+		EntryPolicy *exportPolicyRequest `json:"entry_policy"`
+		Confirm     string               `json:"confirm"`
 	}
 	if err := decodeJSONBody(w, r, &req, maxExportBody); err != nil {
 		s.failDecode(w, err)
@@ -426,102 +735,187 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request, _ *auth.Se
 		writeErr(w, http.StatusBadRequest, "invalid_format", "不支持的导出格式")
 		return
 	}
-	device, err := s.Store.GetDevice(r.Context(), req.DeviceID)
-	if err != nil {
-		writeErr(w, http.StatusNotFound, "device_not_found", "设备不存在")
+	policy := req.EntryPolicy
+	if policy == nil {
+		policy = &exportPolicyRequest{}
+	}
+	// Single-device export is strict: all policy server IDs must be selected.
+	ids, perr := validateExportServerIDs(req.ServerIDs)
+	if perr != nil {
+		writeErr(w, perr.status, perr.code, perr.message)
 		return
 	}
-	if device.Status != model.DeviceStatusActive {
-		writeErr(w, http.StatusConflict, "device_inactive", "只有启用中的设备可以导出配置")
-		return
-	}
-	if len(req.ServerIDs) == 0 || len(req.ServerIDs) > 64 {
-		writeErr(w, http.StatusBadRequest, "invalid_servers", "请选择至少一台、最多 64 台已授权服务器")
-		return
-	}
-	selected := map[string]bool{}
-	for _, id := range req.ServerIDs {
-		if selected[id] {
-			writeErr(w, http.StatusBadRequest, "duplicate_server", "服务器列表包含重复项")
-			return
+	if chainExportFormat(format) && policy.Enabled {
+		allowed := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			allowed[id] = true
 		}
-		selected[id] = true
-	}
-	creds, err := s.Store.ListCredentials(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "load_failed", "无法读取授权信息")
-		return
-	}
-	// Pick unique active credential per (device, server).
-	credByServer := map[string]model.Credential{}
-	for _, c := range creds {
-		if c.DeviceID == device.ID && c.State == model.CredentialActive {
-			if _, exists := credByServer[c.ServerID]; !exists {
-				credByServer[c.ServerID] = c
-			}
-		}
-	}
-	usedNames := map[string]bool{}
-	serverName := map[string]string{}
-	nodes := make([]export.Node, 0, len(req.ServerIDs))
-	for _, sid := range req.ServerIDs {
-		srv, err := s.Store.GetServer(r.Context(), sid)
-		if err != nil {
-			writeErr(w, http.StatusNotFound, "server_not_found", "所选服务器不存在")
-			return
-		}
-		if srv.Status != model.ServerStatusReady {
-			writeErr(w, http.StatusConflict, "server_not_ready", "服务器 "+srv.Name+" 尚未完成部署")
-			return
-		}
-		cred, ok := credByServer[sid]
-		if !ok {
-			writeErr(w, http.StatusForbidden, "not_authorized", "设备没有服务器 "+srv.Name+" 的有效授权")
-			return
-		}
-		name := export.MakeUniqueName(srv.Name, usedNames)
-		serverName[sid] = name
-		host := srv.PublicHost
-		if host == "" {
-			host = srv.Host
-		}
-		nodes = append(nodes, export.Node{
-			Name: name, ServerName: srv.Name, Host: host, Port: srv.ProxyPort,
-			Method: srv.Method, ServerPSK: srv.ServerPSK, UserPSK: cred.PSK,
-		})
-	}
-	if len(req.EntryPolicy) > 64 {
-		writeErr(w, http.StatusBadRequest, "invalid_entry_policy", "入口策略数量过多")
-		return
-	}
-	for landing, entry := range req.EntryPolicy {
-		if !selected[landing] || !selected[entry] {
-			writeErr(w, http.StatusBadRequest, "invalid_entry_policy", "入口策略与落地节点都必须在本次导出的服务器列表中")
-			return
-		}
-		if landing == entry {
-			writeErr(w, http.StatusBadRequest, "invalid_entry_policy", "落地节点不能将自己指定为入口策略")
+		if perr := validatePolicyAgainstServers(policy, allowed); perr != nil {
+			writeErr(w, perr.status, perr.code, perr.message)
 			return
 		}
 	}
-	for i := range nodes {
-		sid := req.ServerIDs[i]
-		if entry, ok := req.EntryPolicy[sid]; ok {
-			nodes[i].EntryName = serverName[entry]
-		}
-	}
-	res, err := export.Generate(export.Options{DeviceName: device.Name, Format: format, Nodes: nodes, Now: s.now()})
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "export_failed", err.Error())
+	res, device, applied, xerr := s.buildDeviceExport(r.Context(), req.DeviceID, format, ids, policy, true)
+	if xerr != nil {
+		writeErr(w, xerr.status, xerr.code, xerr.message)
 		return
-	}
-	policySummary := map[string]string{}
-	for k, v := range req.EntryPolicy {
-		policySummary[serverName[k]] = serverName[v]
 	}
 	s.Audit.Log(r.Context(), "config.export", "device", device.ID, "success", map[string]any{
-		"format": string(format), "server_count": len(nodes), "servers": serverName, "entry_policy": policySummary,
+		"format": string(format), "server_count": len(ids), "servers": ids,
+		"entry_policy": policyAuditSummary(policy), "entry_applied": applied,
 		"plaintext_secret_exported": true,
 	})
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"format": res.Format, "filename": res.Filename, "content_type": res.ContentType,
+		"content": res.Content, "warnings": res.Warnings, "entry_applied": applied,
+	})
+}
+
+type batchExportFile struct {
+	DeviceID     string   `json:"device_id"`
+	DeviceName   string   `json:"device_name"`
+	Filename     string   `json:"filename"`
+	Format       string   `json:"format"`
+	ServerCount  int      `json:"server_count"`
+	EntryApplied bool     `json:"entry_applied"`
+	Warnings     []string `json:"warnings"`
+}
+
+func uniqueArchiveName(name string, used map[string]bool) string {
+	if !used[name] {
+		used[name] = true
+		return name
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s-%d%s", stem, i, ext)
+		if !used[candidate] {
+			used[candidate] = true
+			return candidate
+		}
+	}
+}
+
+func (s *Server) handleBatchExport(w http.ResponseWriter, r *http.Request, _ *auth.Session, _ string) {
+	var req struct {
+		Items       []exportItemRequest  `json:"items"`
+		EntryPolicy *exportPolicyRequest `json:"entry_policy"`
+		Confirm     string               `json:"confirm"`
+	}
+	if err := decodeJSONBody(w, r, &req, maxExportBody); err != nil {
+		s.failDecode(w, err)
+		return
+	}
+	if req.Confirm != "EXPORT" {
+		writeErr(w, http.StatusBadRequest, "confirmation_required", "批量导出明文代理凭据前必须再次确认（输入 EXPORT）")
+		return
+	}
+	if len(req.Items) == 0 || len(req.Items) > 32 {
+		writeErr(w, http.StatusBadRequest, "invalid_items", "批量导出需要 1..32 个设备/格式导出项")
+		return
+	}
+	policy := req.EntryPolicy
+	if policy == nil {
+		policy = &exportPolicyRequest{}
+	}
+	seenPairs := map[string]bool{}
+	chainUnion := map[string]bool{}
+	hasChainItem := false
+	type preparedItem struct {
+		deviceID string
+		format   export.Format
+		ids      []string
+	}
+	items := make([]preparedItem, 0, len(req.Items))
+	for _, it := range req.Items {
+		did := strings.TrimSpace(it.DeviceID)
+		if did == "" {
+			writeErr(w, http.StatusBadRequest, "invalid_items", "批量导出项缺少设备 ID")
+			return
+		}
+		format := export.Format(strings.TrimSpace(it.Format))
+		if !export.ValidFormat(format) {
+			writeErr(w, http.StatusBadRequest, "invalid_format", "不支持的导出格式")
+			return
+		}
+		pair := did + "\x00" + string(format)
+		if seenPairs[pair] {
+			writeErr(w, http.StatusBadRequest, "duplicate_export_item", "批量导出项包含重复的设备与格式组合")
+			return
+		}
+		seenPairs[pair] = true
+		ids, perr := validateExportServerIDs(it.ServerIDs)
+		if perr != nil {
+			writeErr(w, perr.status, perr.code, perr.message)
+			return
+		}
+		if chainExportFormat(format) {
+			hasChainItem = true
+			for _, id := range ids {
+				chainUnion[id] = true
+			}
+		}
+		items = append(items, preparedItem{deviceID: did, format: format, ids: ids})
+	}
+	if hasChainItem && policy.Enabled {
+		if perr := validatePolicyAgainstServers(policy, chainUnion); perr != nil {
+			writeErr(w, perr.status, perr.code, perr.message)
+			return
+		}
+	}
+
+	now := s.now()
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	usedNames := map[string]bool{}
+	files := make([]batchExportFile, 0, len(items))
+	auditDevices := make([]string, 0, len(items))
+	auditFormats := make([]string, 0, len(items))
+	totalServers := 0
+	for _, it := range items {
+		res, device, applied, xerr := s.buildDeviceExport(r.Context(), it.deviceID, it.format, it.ids, policy, false)
+		if xerr != nil {
+			writeErr(w, xerr.status, xerr.code, xerr.message)
+			return
+		}
+		name := uniqueArchiveName(res.Filename, usedNames)
+		hdr := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		hdr.SetMode(0o600)
+		fw, err := zw.CreateHeader(hdr)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "archive_failed", "无法创建批量导出压缩包")
+			return
+		}
+		if _, err := fw.Write([]byte(res.Content)); err != nil {
+			writeErr(w, http.StatusInternalServerError, "archive_failed", "无法写入批量导出压缩包")
+			return
+		}
+		warnings := res.Warnings
+		if warnings == nil {
+			warnings = []string{}
+		}
+		files = append(files, batchExportFile{
+			DeviceID: device.ID, DeviceName: device.Name, Filename: name, Format: string(it.format),
+			ServerCount: len(it.ids), EntryApplied: applied, Warnings: warnings,
+		})
+		auditDevices = append(auditDevices, device.ID)
+		auditFormats = append(auditFormats, string(it.format))
+		totalServers += len(it.ids)
+	}
+	if err := zw.Close(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "archive_failed", "无法完成批量导出压缩包")
+		return
+	}
+	filename := "relaycat-batch-" + now.UTC().Format("20060102-150405") + ".zip"
+	raw := zipBuf.Bytes()
+	s.Audit.Log(r.Context(), "config.export.batch", "batch", filename, "success", map[string]any{
+		"device_count": len(files), "formats": auditFormats, "server_count": totalServers,
+		"devices": auditDevices, "entry_policy": policyAuditSummary(policy),
+		"archive_bytes": len(raw), "plaintext_secret_exported": true,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"filename": filename, "content_type": "application/zip",
+		"content_base64": base64.StdEncoding.EncodeToString(raw), "size": len(raw), "files": files,
+	})
 }
