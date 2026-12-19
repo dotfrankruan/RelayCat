@@ -52,6 +52,7 @@
 - [x] 输出覆写配置选项：`output_override` + 用户输入目标主策略组（默认 `Proxies`）→ `[YAML]` 补丁（`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`，逐节点自动 Transit 组）
 - [x] 批量导出合并为单个配置文件（多设备 + 已有节点 + 入口策略写入同一 YAML/conf）；`POST /api/exports/batch`；`EXPORT` 二次确认；逐节点命名隔离与自动 `ip-version`；审计不含秘密
 - [x] 已有节点（外部/不可管理）：加密 CRUD、API/UI 列表脱敏、标注无法管理；可作为普通节点和入口策略候选参与全部导出格式
+- [x] 导出 YAML 保留原生 UTF-8（中文/国旗 emoji 不转义为 `\UXXXXXXXX`）；服务器重命名 API/UI（`PATCH /api/servers/{id}`，支持 Unicode，不触发远程部署，审计 `server.renamed`）
 - [x] 前端全部资源 `go:embed` 嵌入；无外部 CDN/字体/脚本/遥测；无 innerHTML/localStorage
 - [x] 任务队列：持久化、并发上限 2、失败/回滚状态、Panic 捕获、重启中断标记
 - [x] CLI：`serve`、`version`、`doctor`、`backup`、`restore`，另实现 `export`（0600 文件 + EXPORT 确认 + 入口策略 + `--existing` + `--output-override`）；`serve`/`restore` 数据目录排他锁

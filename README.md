@@ -153,7 +153,7 @@ make fuzz        # 各 Fuzz 目标各运行 10 秒
 1. 浏览器打开 `http://127.0.0.1:8787/`。首次启动会要求设置 **至少 12 个字符** 的应急密码；同一页面会检测并允许**同时勾选注册 Secure Enclave（默认勾选，若可用）和/或 YubiKey**（需触摸并已在 OTP 槽位 2 配置 HMAC-SHA1 challenge-response）。创建后自动解锁一次，之后每次启动默认锁定。注册硬件槽位后，可在「安全设置」中删除密码槽位，仅保留硬件解锁（始终必须保留至少一个有效槽位）。
 2. 在「服务器 → 添加服务器」中填写服务器地址、SSH 端口和用户名。RelayCat 通过系统 SSH Agent（`SSH_AUTH_SOCK`）完成初始认证，显示服务器提供的 **Host Key 指纹**、系统、架构、sudo、systemd、磁盘、工具与已监听端口。若 Agent 未加载初始密钥，先执行 `ssh-add <key>`。
 3. 通过独立可信渠道核对 Host Key 指纹，重新粘贴指纹确认，明确勾选允许 sudo 引导；选择服务器名称、SS2022 方法（默认 AES-128-GCM）与代理端口（默认从 `18443` 起选择空闲端口，要求 `≥1024`，不使用 80/443）。提交后生成任务并异步引导。
-4. 引导完成后，在服务器卡片点击「安装 sing-box」，下载/校验/安装固定版本并首次部署。
+4. 引导完成后，在服务器卡片点击「安装 sing-box」，下载/校验/安装固定版本并首次部署。服务器卡片与详情页支持「重命名」（支持中文、国旗 emoji 等 Unicode 名称；只修改本地显示/导出名称，不触发远程部署）。
 5. 在「设备」中添加设备（如 MacBook、iPhone、iPad、OpenWrt Router），再「授权服务器」。每个设备在每个服务器上获得独立的 SIP023 用户名与独立 SS2022 用户 PSK；只有部署并验证成功后才写入 Vault。
 6. 在「配置导出」选择单设备导出或批量导出（多台设备/已有节点合并写入同一个配置文件），按需勾选「输出覆写配置」生成 `[YAML]` 增量补丁，选择节点与可选入口策略，输入 `EXPORT` 二次确认后导出。页面默认不显示任何明文 PSK 或 SSH 私钥。
 6.1 已有外部节点可在「已有节点」页手动添加；它们会被标注为「无法管理」，RelayCat 仅加密保存凭据并在导出时照常写入配置。
@@ -352,11 +352,13 @@ relaycat ALL=(root) NOPASSWD: /usr/local/libexec/relaycat/relaycat-helper
   - `proxy-groups*`：`where.name` 为用户输入的目标主策略组名称（默认 `Proxies`），`set.+proxies` 追加所有节点名；
   - `dns.fake-ip-filter+`：追加所有节点域名（跳过 IP）。
   覆写模式自动生成逐节点 Transit 组，手动入口策略配置不会应用并会在响应警告中说明。
+- **Unicode 原样输出**：导出 YAML 保留节点名、策略组名中的原生 UTF-8 字符（中文、国旗/emoji 等），不会把 4 字节 Unicode 转义为 `\UXXXXXXXX`；YAML 解析后名称与原始名称一致。
 - **单设备 API**：`POST /api/exports` 接收 `device_id`、`format`、`server_ids`（可空，但需至少选中一个 `existing_node_ids` 或服务器）、`existing_node_ids`、可选 `entry_policy`（`{enabled, name, mode, landing_server_ids, entry_server_ids}`）、`output_override`、`override_group` 与 `confirm: "EXPORT"`，返回 `{format, filename, content_type, content, warnings, entry_applied, node_count}`。单设备导出要求策略 ID 都在本次选中的服务器/已有节点范围内。
 - **批量导出（合并为单个文件）**：界面与 `POST /api/exports/batch` 将多台设备的节点、所选已有节点与共享入口策略写入**同一个配置文件**（默认 Mihomo YAML，不再生成多文件或 ZIP）。请求字段：`format`（默认 `mihomo`）、`items: [{device_id, server_ids}]`（最多 32 台设备，设备不得重复；若只导出已有节点可为空）、`existing_node_ids`、`entry_policy`、`output_override`、`override_group`、`"confirm":"EXPORT"`；响应与单设备一致。多设备合并时节点名使用 `<设备名> - <服务器名>` 以避免冲突；总节点数上限 256。非链式格式仍忽略入口策略并警告，覆写模式仍要求 Mihomo YAML。
 - 导出前二次确认：前端弹窗说明将输出/合并明文秘密并要求输入 `EXPORT`；后端单设备与批量接口都要求 `"confirm":"EXPORT"`，否则返回 `400 confirmation_required`。
 - 导出响应包含明文配置，但接口 `Cache-Control: no-store`，不写入日志/审计，也不在服务端落盘。审计事件只记录设备、格式、节点/服务器数量、ID 与入口策略摘要（不记录内容或 PSK）。
 - 文件权限：Web 下载由浏览器管理保存位置；CLI `relaycat export` 强制以 `0600` 创建目标文件并在覆盖时要求 `--force`；前端提醒下载后执行 `chmod 600`。
+- 重命名服务器：`PATCH /api/servers/{id}` 接收 `{"name":"..."}`（1..64 字符、去首尾空白、拒绝控制字符），仅更新本地记录与导出显示名称并写审计 `server.renamed`，不触发远程配置部署；已有节点与重命名后的服务器名称均按策略名规则转化为导出节点名。
 - 不提供任何上传到第三方订阅转换服务的功能。
 ---
 
@@ -477,7 +479,7 @@ make fuzz               # 各 Fuzz 目标 10 秒
 - **SSH**：固定 Host Key、匹配/变化检测、捕获探测指纹、认证失败不泄露指纹、ECDSA P-521 独立密钥、Agent 空/有密钥、地址/端口/用户名注入校验。
 - **引导**：脚本包含 restrict/forced command/sudoers 精确规则/沙箱单元且不触碰 sshd 配置；非法输入拒绝；通过真实 SSH 通道的引导流程测试。
 - **协议/Helper**：严格 JSON、未知操作/字段/尾随数据、非白名单参数、非固定版本拒绝、路径穿越备份 ID、参数白名单；模拟 `sing-box check` 失败、重启失败、验证失败三类自动回滚；首次部署失败清理；备份加密/篡改/清理；安装 SHA-256 失败。
-- **配置生成/导出**：Mihomo YAML（`dns.fake-ip-filter` 覆盖所有代理服务器域名且跳过 IP、`ip-version` 自动判断、`dialer-proxy`、`[YAML]` 覆写补丁结构）、Surge（`underlying-proxy`）、统一入口策略组（`include_all` / `selected` + `DIRECT`、排除正则转义）、多设备合并单文件、已有节点加密 CRUD 与导出、逐个导出秘密隔离、SIP002/SIP022、Shadowrocket、IPv6 与编码、环检测、非法密钥/主机/端口、URI 解析错误与 Fuzz。
+- **配置生成/导出**：Mihomo YAML（`dns.fake-ip-filter` 覆盖所有代理服务器域名且跳过 IP、`ip-version` 自动判断、`dialer-proxy`、`[YAML]` 覆写补丁结构、国旗/emoji 原样 UTF-8 输出）、Surge（`underlying-proxy`）、统一入口策略组（`include_all` / `selected` + `DIRECT`、排除正则转义）、多设备合并单文件、已有节点加密 CRUD 与导出、服务器重命名 API/UI、逐个导出秘密隔离、SIP002/SIP022、Shadowrocket、IPv6 与编码、环检测、非法密钥/主机/端口、URI 解析错误与 Fuzz。
 - **SS2022**：16/32 字节严格长度、跨算法拒绝、非法 Base64、组合密码解析、SIP023 用户名与 Fuzz。
 - **Provision**：授权失败清理、设备密钥轮换失败保留旧密钥、服务器密钥轮换失败保留全部旧密钥、多服务器停用失败补偿、启用/撤销、独立撤销单凭据失败保留访问。
 - **任务**：队列执行、并发上限 2、失败/回滚标记、Panic 捕获、重启后中断任务标记失败。

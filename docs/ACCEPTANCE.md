@@ -60,5 +60,6 @@
   - 统一入口策略组（`include_all` / `selected` + `DIRECT`）及 `dialer-proxy` / `underlying-proxy`、名称/范围/环校验；
   - 已有/不可管理节点：Vault 加密存储、API/UI 列表脱敏、无头浏览器增删交互与导出纳入 YAML/Surge/URI；
   - 输出覆写配置：`[YAML]` 补丁格式（`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`、用户输入目标主策略组、逐节点 Transit 组）在单设备、合并导出与 CLI/API/UI 均通过验证；
+  - Unicode 输出与服务器重命名：国旗 emoji/中文在 YAML 覆写补丁与完整配置中保持原样 UTF-8（解析 round-trip 一致），`PATCH /api/servers/{id}` 重命名（支持 Unicode、拒绝非法名称、不改远程配置、凭据视图同步名称、审计无密钥）；
   - 批量导出将多设备与已有节点合并写入同一个 YAML/conf（不再打包 ZIP），`EXPORT` 二次确认，审计无明文；
   - 本文档不包含任何真实服务器标识或明文密钥。
