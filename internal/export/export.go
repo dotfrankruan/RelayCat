@@ -573,6 +573,69 @@ func (q quotedString) MarshalYAML() (any, error) {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: string(q), Style: yaml.DoubleQuotedStyle}, nil
 }
 
+// yaml.v3's emitter treats 4-byte UTF-8 (emoji, flags, supplementary CJK) as
+// non-printable and escapes it as \UXXXXXXXX inside double-quoted scalars.
+// We keep all user strings in double quotes, so restore those escapes to
+// literal UTF-8 after marshalling. Single backslashes from user data are
+// already emitted as \\ and are preserved; only printable >= U+10000 code
+// points inside double-quoted scalars are decoded.
+func restoreYAMLUnicode(raw []byte) []byte {
+	out := make([]byte, 0, len(raw))
+	inDouble := false
+	for i := 0; i < len(raw); {
+		b := raw[i]
+		if !inDouble {
+			out = append(out, b)
+			if b == '"' {
+				inDouble = true
+			}
+			i++
+			continue
+		}
+		if b == '"' {
+			inDouble = false
+			out = append(out, b)
+			i++
+			continue
+		}
+		if b != '\\' {
+			out = append(out, b)
+			i++
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '\\' {
+			out = append(out, raw[i], raw[i+1])
+			i += 2
+			continue
+		}
+		if i+9 < len(raw) && raw[i+1] == 'U' {
+			if v, err := strconv.ParseUint(string(raw[i+2:i+10]), 16, 32); err == nil {
+				r := rune(v)
+				if r >= 0x10000 && r <= 0x10FFFF {
+					out = append(out, string(r)...)
+					i += 10
+					continue
+				}
+			}
+		}
+		out = append(out, b)
+		i++
+		if i < len(raw) {
+			out = append(out, raw[i])
+			i++
+		}
+	}
+	return out
+}
+
+func marshalYAML(v any) ([]byte, error) {
+	raw, err := yaml.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return restoreYAMLUnicode(raw), nil
+}
+
 type mihomoProxy struct {
 	Name        quotedString `yaml:"name"`
 	Type        string       `yaml:"type"`
@@ -709,7 +772,7 @@ func renderMihomo(device string, nodes []Node, transit *TransitPolicy) (string, 
 	mainProxies = append(mainProxies, "DIRECT")
 	groups = append(groups, mihomoGroup{Name: quotedString("RelayCat"), Type: "select", Proxies: mainProxies})
 	cfg.ProxyGroups = groups
-	body, err := yaml.Marshal(&cfg)
+	body, err := marshalYAML(&cfg)
 	if err != nil {
 		return "", err
 	}
@@ -823,7 +886,7 @@ func renderMihomoOverride(device string, nodes []Node, targetGroup string) (stri
 	if domains := buildProxyDomainFilter(nodes); len(domains) > 0 {
 		cfg.DNS = &mihomoOverrideDNS{FakeIPFilterPlus: domains}
 	}
-	body, err := yaml.Marshal(&cfg)
+	body, err := marshalYAML(&cfg)
 	if err != nil {
 		return "", err
 	}

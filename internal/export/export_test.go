@@ -730,6 +730,64 @@ func TestMihomoOverridePatchExport(t *testing.T) {
 	}
 }
 
+func TestYAMLUnicodeEmojiAndFlagsNotEscaped(t *testing.T) {
+	flagName := "🇨🇦 东京 Exit"
+	target := "Proxies 🇯🇵 主组"
+	literalBackslash := `Node \U0001F600 literal`
+	nodes := testNodes(t)
+	nodes[0].Name = flagName
+	nodes[1].Name = literalBackslash
+	// Complete config.
+	res, err := Generate(Options{DeviceName: "MacBook", Format: FormatMihomo, Nodes: nodes, Transit: &TransitPolicy{Name: "🇯🇵 Transit", Mode: EntryModeIncludeAll, LandingNames: []string{flagName}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Content, flagName) || !strings.Contains(res.Content, "🇯🇵 Transit") {
+		t.Fatalf("Mihomo YAML escaped flag/emoji characters:\n%s", res.Content)
+	}
+	if strings.Contains(res.Content, `\U0001F1E8`) || strings.Contains(res.Content, `\U0001F1EF`) {
+		t.Fatalf("Mihomo YAML still contains escaped flag sequences:\n%s", res.Content)
+	}
+	parsed := parseMihomo(t, res.Content)
+	if parsed.Proxies[0].Name != flagName || parsed.Proxies[1].Name != literalBackslash {
+		t.Fatalf("YAML unicode round-trip mismatch: %+v", parsed.Proxies)
+	}
+	if parsed.ProxyGroups[0].Name != "🇯🇵 Transit" || !strings.Contains(parsed.ProxyGroups[0].ExcludeFilter, flagName) {
+		t.Fatalf("YAML group unicode mismatch: %+v", parsed.ProxyGroups[0])
+	}
+	// Override config.
+	ov, err := Generate(Options{DeviceName: "MacBook", Format: FormatMihomo, Nodes: nodes, OutputOverride: true, OverrideGroup: target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ov.Content, flagName) || !strings.Contains(ov.Content, target) {
+		t.Fatalf("override YAML escaped flag/emoji characters:\n%s", ov.Content)
+	}
+	if strings.Contains(ov.Content, `\U0001F1E8`) || strings.Contains(ov.Content, `\U0001F1EF`) {
+		t.Fatalf("override YAML still contains escaped flag sequences:\n%s", ov.Content)
+	}
+	ovParsed := parseOverrideExportForTest(t, ov.Content)
+	if ovParsed.ProxiesPlus[0].Name != flagName || ovParsed.GroupsStar.Where.Name != target {
+		t.Fatalf("override unicode round-trip mismatch: %+v", ovParsed)
+	}
+	if ovParsed.ProxiesPlus[1].Name != literalBackslash {
+		t.Fatalf("literal backslash node round-trip mismatch: %q", ovParsed.ProxiesPlus[1].Name)
+	}
+}
+
+func parseOverrideExportForTest(t *testing.T, content string) parsedOverride {
+	t.Helper()
+	const prefix = "[YAML]\n"
+	if !strings.HasPrefix(content, prefix) {
+		t.Fatalf("override output missing [YAML] header")
+	}
+	var out parsedOverride
+	if err := yaml.Unmarshal([]byte(strings.TrimPrefix(content, prefix)), &out); err != nil {
+		t.Fatalf("override YAML parse failed: %v\n%s", err, content)
+	}
+	return out
+}
+
 func TestParseSSURIMalformed(t *testing.T) {
 	bad := []string{
 		"", "http://x", "ss://", "ss://@", "ss://abc@", "ss://abc@host", "ss://abc@host:0",
