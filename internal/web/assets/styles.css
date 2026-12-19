@@ -349,7 +349,10 @@ dialog.modal::backdrop { background: rgba(8, 22, 17, 0.58); backdrop-filter: blu
 .tab.active { background: var(--accent-soft); border-color: #9dd9c7; color: var(--accent-strong); font-weight: 630; }
 .search-input { max-width: 300px; }
 .export-layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr); gap: 16px; align-items: start; }
+.export-card-head { flex-wrap: wrap; }
 .export-format-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.export-policy-panel { border: 1px solid var(--line); border-radius: 11px; padding: 12px 13px; background: var(--surface-soft); display: flex; flex-direction: column; gap: 10px; }
+.export-check-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px 12px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
 .format-card { border: 1px solid var(--line); border-radius: 11px; padding: 11px 12px; background: #fff; text-align: left; display: flex; flex-direction: column; gap: 3px; }
 .format-card:hover { border-color: var(--line-strong); background: var(--surface-soft); }
 .format-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(15,138,108,0.16); background: #f4fbf8; }
@@ -399,6 +402,7 @@ dialog.modal::backdrop { background: rgba(8, 22, 17, 0.58); backdrop-filter: blu
   .meta-cell:last-child { border-bottom: 0 !important; }
   .server-grid { grid-template-columns: 1fr; }
   .export-format-grid { grid-template-columns: 1fr; }
+  .export-check-grid { grid-template-columns: 1fr; }
   .kv-table { grid-template-columns: 1fr; gap: 1px 0; }
   .kv-table .v { margin-bottom: 8px; }
   .topbar-title h1 { font-size: 19px; }
