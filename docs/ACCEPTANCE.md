@@ -1,66 +1,69 @@
-# 真实服务器验收记录（已脱敏）
+# Real-Server Acceptance Record (Redacted)
 
-- 验收日期：2026-12-16 / 2026-12-17（UTC+8）
-- 管理端：macOS arm64（Darwin 27.3.0），`relaycat 0.1.0-dev`
-- 测试服务器：一台专用 Linux 测试服务器（Debian GNU/Linux 13 trixie，linux/amd64，systemd），由所有者明确授权用于验收；本文档不记录其主机名、域名、IP、SSH 端口、账户名、指纹或密钥标识。
-- 初始认证：使用系统 SSH Agent 中加载的 ECDSA 密钥；RelayCat 自身只请求 Agent 签名，不读取或导出私钥。
-- 本文档不包含任何密码、PSK、SSH 私钥、导出配置明文或恢复码。
+English | [简体中文](ACCEPTANCE.zh-CN.md)
 
-## 验收结果总览
+- Acceptance dates: 2026-12-16 / 2026-12-17 (UTC+8)
+- Management client: macOS arm64 (Darwin 27.3.0), `relaycat 0.1.0-dev`
+- Test server: one dedicated Linux test server (Debian GNU/Linux 13 trixie, linux/amd64, systemd), explicitly authorized by its owner for acceptance testing; this document does not record its hostname, domain, IP, SSH port, account names, fingerprints, or key identifiers.
+- Initial authentication: used an ECDSA key loaded in the system SSH Agent; RelayCat itself only requests Agent signatures and does not read or export the private key.
+- This document contains no passwords, PSKs, SSH private keys, exported plaintext configuration, or recovery codes.
 
-| # | 验收步骤 | 结果 | 关键证据（已脱敏） |
+## Acceptance Results Overview
+
+| # | Acceptance step | Result | Key evidence (redacted) |
 | --- | --- | --- | --- |
-| 1 | SSH Agent 首次连接 | ✅ | 探测接口返回 200；成功获取 Host Key 类型与 SHA-256 指纹、操作系统、CPU 架构、sudo、systemd、磁盘、工具与 TCP/UDP 监听端口 |
-| 2 | 注册服务器 | ✅ | 创建服务器记录并加入引导任务；注册要求显式确认 Host Key 指纹并再次粘贴指纹，同时确认 sudo 引导 |
-| 3 | 创建 RelayCat 专用管理用户和密钥 | ✅ | 创建 `relaycat`（密码锁定）与 `relaycat-sb`（nologin）；为每台服务器生成独立 ECDSA P-521 管理密钥，私钥仅存于 Vault 加密记录 |
-| 4 | 验证受限权限及新 SSH 密钥 | ✅ | 新密钥经 forced command 成功调用 `system.info`；`authorized_keys` 含 `restrict,command="/usr/local/libexec/relaycat/relaycat-remote"`；sudoers 仅允许 `/usr/local/libexec/relaycat/relaycat-helper`；`relaycat` 执行 `sudo -n id` 被拒绝；合法 JSON 经 sudo 调 helper 返回 `relaycat_helper_ok=true` |
-| 5 | 安装 sing-box | ✅ | 固定版本 `1.14.9` 安装到 RelayCat 专属路径；官方 amd64 归档 SHA-256 匹配；`sing-box version` 输出 1.14.9；服务已 enable。期间发现并修复 systemd 沙箱缺少 `AF_NETLINK` 导致 sing-box 初始化网络失败的问题 |
-| 6 | 部署 SS2022 服务 | ✅ | `config.apply` 成功；`relaycat-sing-box.service` active；`*:18443` TCP+UDP 监听；配置 `0640 root:relaycat-sb`；首次部署版本 v1（0 用户，仅监听验证） |
-| 7 | 创建至少两个独立 Device | ✅ | 创建两个独立设备（笔记本与手机）；授权后分别获得不同 SIP023 用户名，用户 PSK 独立生成且不复用 |
-| 8 | 验证 TCP 和 UDP 代理功能 | ✅ | 两次授权部署均由 helper 在远端完成真实 TCP echo + SOCKS5 UDP Associate echo 验证（`proxy_verified=true`）；另外在测试服务器本机使用真实 sing-box 1.14.9 客户端加载导出凭据对应的复合密码连接 `127.0.0.1:18443`，两台设备均得到 `TCP_OK UDP_OK` |
-| 9 | 导出客户端配置并验证格式 | ✅ | 导出 Mihomo YAML、Surge Profile、SIP002 URI、Shadowrocket 兼容链接；文件均 `0600`；Mihomo YAML 解析正确；Surge 复合密码与 Mihomo 一致；SIP002 为百分号编码明文 userinfo；Shadowrocket 为 URL-safe Base64 userinfo 且解码后复合密码一致；缺少 `EXPORT` 确认被 `400 confirmation_required` 拒绝；空服务器范围被 `400 invalid_servers` 拒绝 |
-| 10 | 密钥轮换和独立设备撤销 | ✅ | ① 轮换单设备密钥成功；② 轮换服务器密钥成功（服务器 PSK 与全部活跃用户 PSK 同事务切换）；③ 独立撤销一台设备成功，另一台设备保持生效。真实 sing-box 客户端验证矩阵：轮换前/轮换后的失效配置均被拒；最新配置与服务器轮换后仍有效的配置 TCP/UDP 成功 |
-| 11 | 模拟错误配置并验证自动回滚 | ✅ | 在测试服务器上用临时 TCP 监听占用候选端口，构造通过 `sing-box check` 但验证会失败的候选配置，直接调用 `relaycat-helper config.apply`。返回 `ok=false, code=apply_failed_rolled_back, rolled_back=true, previous_restored=true`；配置 SHA-256 与回滚前完全一致，端口与服务状态恢复；新增一份加密备份（不含明文 PSK） |
-| 12 | 重启测试服务器，验证代理服务恢复 | ✅ | 重启后 SSH 恢复；`relaycat-sing-box.service` active 且 enabled，TCP/UDP 代理端口自动监听；重启后再次运行真实 sing-box 客户端验证矩阵，最新配置 TCP/UDP 成功，失效配置继续被拒 |
-| 13 | 关闭 RelayCat，验证代理服务独立运行 | ✅ | 停止本机 `relaycat serve` 进程后，测试服务器代理不受影响；再次验证最新配置 TCP/UDP 成功 |
-| 14 | 重新打开 RelayCat，验证 Vault 解锁 | ✅ | 重启后 `/api/status` 返回 `initialized=true, locked=true`；未解锁时 `/api/servers` 返回 `423 vault_locked`；错误密码返回 `401`；正确密码解锁成功；服务器/设备/凭据/任务/审计数据完整；CLI backup/restore 及恢复副本独立解锁验证通过 |
+| 1 | Initial SSH Agent connection | ✅ | Probe API returns 200; successfully retrieves Host Key type and SHA-256 fingerprint, operating system, CPU architecture, sudo, systemd, disk, tools, and TCP/UDP listening ports |
+| 2 | Register server | ✅ | Creates server record and enqueues bootstrap task; registration requires explicit confirmation of the Host Key fingerprint and re-pasting the fingerprint, plus confirmation of sudo bootstrap |
+| 3 | Create RelayCat dedicated management user and key | ✅ | Creates `relaycat` (password-locked) and `relaycat-sb` (nologin); generates an independent ECDSA P-521 management key for each server; the private key is stored only in an encrypted Vault record |
+| 4 | Verify restricted privileges and the new SSH key | ✅ | The new key successfully invokes `system.info` through the forced command; `authorized_keys` contains `restrict,command="/usr/local/libexec/relaycat/relaycat-remote"`; sudoers only allows `/usr/local/libexec/relaycat/relaycat-helper`; `relaycat` running `sudo -n id` is denied; valid JSON calling the helper via sudo returns `relaycat_helper_ok=true` |
+| 5 | Install sing-box | ✅ | Pinned version `1.14.9` installed to RelayCat's dedicated path; official amd64 archive SHA-256 matches; `sing-box version` outputs 1.14.9; service enabled. During this step, found and fixed a missing `AF_NETLINK` in the systemd sandbox that caused sing-box network initialization to fail |
+| 6 | Deploy SS2022 service | ✅ | `config.apply` succeeds; `relaycat-sing-box.service` active; `*:18443` listening on TCP+UDP; configuration `0640 root:relaycat-sb`; first deployment version v1 (0 users, listening verification only) |
+| 7 | Create at least two independent Devices | ✅ | Creates two independent devices (laptop and phone); after authorization, each receives a distinct SIP023 username, with independently generated user PSKs and no reuse |
+| 8 | Verify TCP and UDP proxy functionality | ✅ | Both authorization deployments were verified on the remote server by the helper using real TCP echo + SOCKS5 UDP Associate echo (`proxy_verified=true`); additionally, on the test server itself, a real sing-box 1.14.9 client loaded the composite password corresponding to the exported credentials and connected to `127.0.0.1:18443`; both devices obtained `TCP_OK UDP_OK` |
+| 9 | Export client configurations and verify formats | ✅ | Exported Mihomo YAML, Surge Profile, SIP002 URI, and Shadowrocket-compatible links; all files are `0600`; Mihomo YAML parses correctly; the Surge composite password matches Mihomo; SIP002 uses percent-encoded plaintext userinfo; Shadowrocket uses URL-safe Base64 userinfo and decodes to the same composite password; missing `EXPORT` confirmation is rejected with `400 confirmation_required`; an empty server scope is rejected with `400 invalid_servers` |
+| 10 | Key rotation and independent device revocation | ✅ | ① Rotating a single device key succeeds; ② rotating the server key succeeds (server PSK and all active user PSKs switch atomically); ③ independently revoking one device succeeds while the other remains effective. Real sing-box client verification matrix: both pre-rotation and post-rotation invalidated configurations are rejected; the latest configuration and the configuration still valid after server rotation succeed over TCP/UDP |
+| 11 | Simulate a bad configuration and verify automatic rollback | ✅ | On the test server, a temporary TCP listener occupied the candidate port to construct a candidate configuration that passes `sing-box check` but fails verification, then `relaycat-helper config.apply` was invoked directly. It returned `ok=false, code=apply_failed_rolled_back, rolled_back=true, previous_restored=true`; configuration SHA-256 exactly matches pre-rollback, and port and service state are restored; one new encrypted backup was added (no plaintext PSK) |
+| 12 | Reboot the test server and verify proxy service recovery | ✅ | After reboot, SSH recovers; `relaycat-sing-box.service` is active and enabled; the TCP/UDP proxy ports listen automatically; after reboot, the real sing-box client verification matrix was run again: the latest configuration succeeds over TCP/UDP, and invalidated configurations remain rejected |
+| 13 | Shut down RelayCat and verify the proxy service runs independently | ✅ | After stopping the local `relaycat serve` process, the test server proxy is unaffected; the latest configuration was verified again over TCP/UDP |
+| 14 | Reopen RelayCat and verify Vault unlock | ✅ | After restart, `/api/status` returns `initialized=true, locked=true`; while locked, `/api/servers` returns `423 vault_locked`; wrong password returns `401`; correct password unlocks successfully; server/device/credential/task/audit data is intact; CLI backup/restore and independent unlock verification of the restored copy pass |
 
-## 验收过程中发现并修复的问题
+## Issues Found and Fixed During Acceptance
 
-1. **引导脚本公钥换行计数**：`base64 -d` 输出无尾随换行导致行数为 0；修复为追加换行后再校验单行。
-2. **`/etc/relaycat` 目录权限**：最初为 `root:root 0750` 导致 `relaycat-sb` 无法遍历读取配置；修复为 `root:relaycat-sb 0750`。
-3. **systemd 沙箱缺少 `AF_NETLINK`**：`RestrictAddressFamilies` 阻止 sing-box 创建 netlink socket；模板加入 `AF_NETLINK` 后部署/验证成功。首次部署失败时 helper 按设计停止服务并移除失败配置。
-4. **重试安装入口**：首次部署失败后服务器状态变为 `error`，补充允许从 `error` 状态重试安装/部署。
-5. **Web 静态文件路由**：修复 index.html 重定向循环与 `/assets/*` 路径映射。
-6. **前端空节点渲染**：修复 `replaceChildren(null)` 显示字面量 `null` 及服务器详情页表格括号嵌套问题。
-7. **CLI 导出**：新增 `relaycat export`，终端隐藏读取密码、要求 `EXPORT` 确认、强制 `0600` 写文件、不打印明文。
-8. **数据目录锁**：`serve` 与 `restore` 获取排他文件锁，避免同一数据目录被多进程并发使用。
-9. **备份保留顺序**：备份清理排序改用完整精度修改时间，避免同一秒内创建的备份因按 ID 排序误删最新备份。
+1. **Bootstrap script public-key newline count**: `base64 -d` output had no trailing newline, causing line count to be 0; fixed by appending a newline before validating a single line.
+2. **`/etc/relaycat` directory permissions**: initially `root:root 0750`, which prevented `relaycat-sb` from traversing and reading the configuration; fixed to `root:relaycat-sb 0750`.
+3. **Missing `AF_NETLINK` in the systemd sandbox**: `RestrictAddressFamilies` blocked sing-box from creating a netlink socket; after adding `AF_NETLINK` to the template, deployment/verification succeeded. On initial deployment failure, the helper stopped the service and removed the failed configuration as designed.
+4. **Retry install entry point**: after the first deployment failure, the server state became `error`; added support for retrying install/deploy from the `error` state.
+5. **Web static file routing**: fixed the index.html redirect loop and `/assets/*` path mapping.
+6. **Frontend empty-node rendering**: fixed `replaceChildren(null)` displaying the literal `null` and nested table brackets on the server detail page.
+7. **CLI export**: added `relaycat export`, hidden terminal password input, `EXPORT` confirmation, mandatory `0600` file creation, and no plaintext printing.
+8. **Data directory lock**: `serve` and `restore` acquire an exclusive file lock to avoid multiple processes concurrently using the same data directory.
+9. **Backup retention ordering**: backup cleanup sorting now uses full-precision modification time, preventing backups created within the same second from mistakenly deleting the newest backup due to ID sorting.
 
-## 验收时测试服务器上的 RelayCat 产物（保留运行）
+## RelayCat Artifacts on the Test Server at Acceptance Time (Left Running)
 
-- 账户：`relaycat`、`relaycat-sb`
-- 文件：`/usr/local/libexec/relaycat/{relaycat-helper,relaycat-remote,sing-box}`、`/etc/relaycat/{relaycat-owned.json,backup.key,sing-box/config.json}`、`/var/lib/relaycat/.ssh/authorized_keys`、`/var/lib/relaycat/backups/`（加密备份）
-- `/etc/sudoers.d/relaycat`、`/etc/systemd/system/relaycat-sing-box.service`（enabled + active）
-- 服务：`relaycat-sing-box.service` 监听 `*:18443` TCP+UDP，仅包含验收时仍生效的设备用户
-- 未修改：`sshd_config`、SSH 端口、现有管理员账户、防火墙、Nginx、DNS、Tailscale 等服务
-- 验收期间启动的临时 TCP/UDP echo 服务（仅绑定 `127.0.0.1` 高端口）、占用端口监听及 `/tmp` 临时文件均已清理；验收用导出明文配置与临时脚本已删除。
+- Accounts: `relaycat`, `relaycat-sb`
+- Files: `/usr/local/libexec/relaycat/{relaycat-helper,relaycat-remote,sing-box}`, `/etc/relaycat/{relaycat-owned.json,backup.key,sing-box/config.json}`, `/var/lib/relaycat/.ssh/authorized_keys`, `/var/lib/relaycat/backups/` (encrypted backups)
+- `/etc/sudoers.d/relaycat`, `/etc/systemd/system/relaycat-sing-box.service` (enabled + active)
+- Service: `relaycat-sing-box.service` listens on `*:18443` TCP+UDP and contains only the device users still effective at acceptance time
+- Not modified: `sshd_config`, SSH port, existing administrator accounts, firewall, Nginx, DNS, Tailscale, and other services
+- Temporary TCP/UDP echo services started during acceptance (bound only to `127.0.0.1` high ports), the port-occupying listener, and `/tmp` temporary files have all been cleaned up; the exported plaintext configurations and temporary scripts used for acceptance have been deleted.
 
-## 验收环境说明与限制
+## Acceptance Environment Notes and Limitations
 
-- **公网代理端口外部链路测试受限**：开发机所在网络环境存在透明代理/DNS 拦截，无法从开发机直接对测试服务器公网代理端口完成真实链路测试；因此第 8 步的真实 sing-box 客户端 TCP/UDP 验证在测试服务器本机针对 `127.0.0.1:18443` 执行，同时依赖 helper 在每次部署时通过运行中的 SS2022 入站完成独立 E2E 验证。测试服务器上确认代理端口 TCP/UDP 正常监听。历史验收版本未自动处理 UFW；当前版本在部署检测到已启用 UFW 时会自动放行代理端口 TCP/UDP（见后续本地验证），云安全组及其他防火墙仍需用户自行放行。
-- **Secure Enclave**：槽位使用真实 Secure Enclave P-256 硬件密钥令牌 + ECDH，并启用 `UserPresence` 访问控制；自动化测试通过关闭交互上下文验证硬件会拒绝静默操作（`User interaction required`）。真实 Touch ID / 系统密码弹窗需要人工在场确认，界面会在解锁时提示「请在 Touch ID 或系统密码提示中确认」。
-- **YubiKey**：Provider 使用 OTP 槽位 2 的 HMAC-SHA1 challenge-response + HKDF；开发环境如无物理 YubiKey，运行时检测会如实显示不可用原因；使用前需用户自行确认槽位 2 已配置为带触摸的 challenge-response，RelayCat 不会修改 YubiKey 配置。
-- **本地 Vault**：验收用数据目录与解锁凭据仅保存在本机，不进入仓库；验收后可按需重新初始化个人 Vault。
+- **External-path testing of the public proxy port was restricted**: the development machine's network environment has a transparent proxy/DNS interception, so a real end-to-end test from the development machine directly to the test server's public proxy port could not be completed; therefore the real sing-box client TCP/UDP verification in step 8 was performed locally on the test server against `127.0.0.1:18443`, while also relying on the helper's independent E2E verification through the running SS2022 inbound on each deployment. The test server confirmed that the proxy port listens correctly on TCP/UDP. Earlier acceptance versions did not handle UFW automatically; the current version automatically allows the proxy port's TCP/UDP when an active UFW is detected during deployment (see subsequent local verification), while cloud security groups and other firewalls still need to be opened by the user.
+- **Secure Enclave**: the slot uses a real Secure Enclave P-256 hardware key token + ECDH and enables `UserPresence` access control; automated tests verify that the hardware rejects silent operations when the interaction context is disabled (`User interaction required`). A real Touch ID / system password prompt requires a human present to confirm; on unlock, the UI prompts `请在 Touch ID 或系统密码提示中确认…` (Please confirm in the Touch ID or system password prompt…).
+- **YubiKey**: the Provider uses HMAC-SHA1 challenge-response on OTP slot 2 + HKDF; if the development environment has no physical YubiKey, runtime detection honestly shows the reason for unavailability; before use, the user must confirm that slot 2 is configured for touch-enabled challenge-response; RelayCat does not modify YubiKey configuration.
+- **Local Vault**: the acceptance data directory and unlock credentials are kept only on the local machine and are not committed to the repository; after acceptance, a personal Vault can be re-initialized as needed.
 
-## 后续本地自动化验证（未使用真实服务器）
+## Subsequent Local Automated Verification (No Real Server Used)
 
-- 2026-12-19：配置导出增强通过本地 Go 单元/集成测试、`go vet`、前端静态检查与无头 Chrome 页面冒烟测试，未接触真实服务器或真实密钥：
-  - Mihomo YAML 输出 `dns.fake-ip-filter`，覆盖全部代理/已有节点域名（去重并跳过 IP 字面量）；`ip-version` 通过可注入解析器自动判断 `dual`/`ipv4`/`ipv6`；
-  - 统一入口策略组（`include_all` / `selected` + `DIRECT`）及 `dialer-proxy` / `underlying-proxy`、名称/范围/环校验；
-  - 已有/不可管理节点：Vault 加密存储、API/UI 列表脱敏、无头浏览器增删交互与导出纳入 YAML/Surge/URI；
-  - 输出覆写配置：`[YAML]` 补丁格式（`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`、用户输入目标主策略组、逐节点 Transit 组）在单设备、合并导出与 CLI/API/UI 均通过验证；
-  - Unicode 输出与服务器重命名：国旗 emoji/中文在 YAML 覆写补丁与完整配置中保持原样 UTF-8（解析 round-trip 一致），`PATCH /api/servers/{id}` 重命名（支持 Unicode、拒绝非法名称、不改远程配置、凭据视图同步名称、审计无密钥）；
-  - 批量导出将多设备与已有节点合并写入同一个 YAML/conf（不再打包 ZIP），`EXPORT` 二次确认，审计无明文；
-  - UFW 自动处理：helper 在已启用 UFW 时仅调用固定 `ufw allow <port>/tcp` 与 `<port>/udp`（幂等、不修改 SSH/其他规则、不启用/重置 UFW）；未启用/未安装 UFW 不修改规则；`ufw status`/`ufw allow` 失败返回 `firewall_failed` 且不改变当前配置/服务/备份；测试覆盖成功、未启用、未安装、失败中止与状态解析。
-  - 本文档不包含任何真实服务器标识或明文密钥。
+- 2026-12-19: configuration export enhancements passed local Go unit/integration tests, `go vet`, frontend static checks, and headless Chrome page smoke tests, without touching a real server or real keys:
+  - Mihomo YAML outputs `dns.fake-ip-filter` covering all proxy/existing-node domains (deduplicated and skipping IP literals); `ip-version` automatically determines `dual`/`ipv4`/`ipv6` via an injectable resolver;
+  - Unified transit policy group (`include_all` / `selected` + `DIRECT`) and `dialer-proxy` / `underlying-proxy`, name/scope/cycle validation;
+  - Existing/unmanaged nodes: encrypted Vault storage, redacted API/UI list responses, headless browser add/delete interaction, and inclusion in YAML/Surge/URI exports;
+  - Output override configuration: `[YAML]` patch format (`proxies+` / `proxy-groups+` / `proxy-groups*` / `dns.fake-ip-filter+`, user-supplied target primary policy group, per-node Transit group) verified in single-device export, batch export, and CLI/API/UI;
+  - Unicode output and server rename: flag emoji/Chinese remain native UTF-8 in YAML override patches and full configurations (parse round-trip consistent), `PATCH /api/servers/{id}` rename (supports Unicode, rejects invalid names, does not modify remote configuration, credential views reflect the renamed server, audit contains no keys);
+  - Batch export merges multiple devices and existing nodes into a single YAML/conf (no longer packaged as ZIP), `EXPORT` second confirmation, audit contains no plaintext;
+  - UFW automatic handling: when UFW is active, the helper only calls fixed `ufw allow <port>/tcp` and `<port>/udp` (idempotent, does not modify SSH/other rules, does not enable/reset UFW); inactive/not-installed UFW leaves rules untouched; `ufw status`/`ufw allow` failure returns `firewall_failed` without changing current configuration/service/backups; tests cover success, inactive, not installed, failure abort, and status parsing.
+  - Bilingual Dashboard (2026-12-22): headless Chrome smoke verified English/Chinese lock screens, language switch updates `?lang=`, document language and preserves route/session; all main authenticated routes and existing-node modal render in English with no leftover Chinese UI text (except the `中文` autonym); `go test ./...`, `node --check` and forbidden-API checks pass.
+  - This document contains no real server identifiers or plaintext keys.
