@@ -237,7 +237,7 @@
   "2022-blake3-aes-256-gcm（32 字节）": "2022-blake3-aes-256-gcm (32 bytes)",
   "客户端连接地址（默认同服务器地址）": "Client connection address (defaults to server address)",
   "确认并开始引导": "Confirm and start bootstrap",
-  "此服务器不满足首次引导条件（需要 Linux amd64/arm64、systemd 与免密 sudo）。": "This server does not meet the first-bootstrap requirements (needs Linux amd64/arm64, systemd and passwordless sudo).",
+  "此服务器不满足首次引导条件（需要 Linux amd64/arm64、systemd 与免密 sudo）。": "This server does not meet the first-bootstrap requirements (requires Linux amd64/arm64, systemd and passwordless sudo).",
   "必须先核对并勾选确认 Host Key 指纹。": "Verify and check the Host Key fingerprint confirmation first.",
   "输入的指纹与探测结果不一致，无法继续。": "The entered fingerprint does not match the probe result; cannot continue.",
   "必须明确确认允许使用 sudo 完成首次引导。": "You must explicitly confirm that sudo may be used for the first bootstrap.",
@@ -332,7 +332,7 @@
   "全部任务": "All tasks",
   "最近审计事件": "Recent audit events",
   "已登记的服务器": "Registered servers",
-  " 台 · 所有远程操作通过现有 SSH 服务与受限 helper 完成": " servers · all remote operations go through the existing SSH service and restricted helper",
+  " 台 · 所有远程操作通过现有 SSH 服务与受限 helper 完成": " server(s) · all remote operations go through the existing SSH service and restricted helper",
   "RelayCat 使用服务器上已有的 OpenSSH 服务作为唯一管理通道。首次注册需要通过系统 SSH Agent 完成身份认证、核对 Host Key 指纹并明确确认 sudo 引导。": "RelayCat uses the server's existing OpenSSH service as its only management channel. First registration authenticates through the system SSH Agent, verifies the Host Key fingerprint, and explicitly confirms sudo bootstrap.",
   "添加第一台服务器": "Add first server",
   "重试安装/部署": "Retry install/deploy",
@@ -369,7 +369,7 @@
   "服务器详情 · ": "Server details · ",
   "查询状态": "Check status",
   "正在查询…": "Checking…",
-  "查询完成：服务 {service} · sing-box {version} · 配置用户 {users} · 加密备份 {backups} 个": "Check complete: service {service} · sing-box {version} · config users {users} · encrypted backups {backups}",
+  "查询完成：服务 {service} · sing-box {version} · 配置用户 {users} · 加密备份 {backups} 个": "Check complete: service {service} · sing-box {version} · config users {users} · encrypted backups: {backups}",
   "检测到的现有活动服务：": "Existing active services detected: ",
   "（RelayCat 未做任何修改）": " (no changes made by RelayCat)",
   "轮换服务器 PSK 与全部用户密钥": "Rotate server PSK and all user keys",
@@ -438,7 +438,7 @@
   "将立即撤销运行中的代理访问": "Running proxy access will be revoked immediately",
   "停用后，该设备在所有服务器上的用户会被从运行配置中移除并验证连通性。凭据本身保留但不可用，可稍后重新启用；停用期间不能进行配置导出。若任一服务器更新失败，已更新的服务器会被补偿回滚，设备保持启用。": "After disabling, this device's users are removed from running configs on every server and connectivity is verified. Credentials are kept but become unusable, and the device can be re-enabled later; config export is unavailable while disabled. If any server update fails, already-updated servers are compensated with rollback and the device stays enabled.",
   "输入设备名称 ": "Enter device name ",
-  " 以确认停用": " to confirm disable",
+  " 以确认停用": " to confirm disabling",
   "重新启用设备 ": "Re-enable device ",
   "将把该设备仍有效的授权重新部署到所有相关服务器并验证连通性。此操作不会自动轮换此前使用过的密钥；如需更换密钥，请在启用后轮换。": "Re-deploys the device's still-valid authorizations to all relevant servers and verifies connectivity. This does not automatically rotate previously used keys; rotate them after enabling if needed.",
   "撤销": "Revoke",
@@ -526,8 +526,8 @@
   "由输出覆写模式自动生成逐节点 Transit 组": "Per-node Transit groups are generated automatically by output override mode",
   "未启用": "Disabled",
   "已勾选，但当前格式不支持入口策略（不会写入）": "Enabled, but the current format does not support entry policy (not written)",
-  "include_all（全部非落地节点 + DIRECT）· 落地 {n} 个": "include_all (all non-landing nodes + DIRECT) · {n} landing",
-  "selected（指定入口候选 + DIRECT）· 落地 {landing} / 入口 {entry} 个": "selected (specified entry candidates + DIRECT) · {landing} landing / {entry} entry",
+  "include_all（全部非落地节点 + DIRECT）· 落地 {n} 个": "include_all (all non-landing nodes + DIRECT) · landing nodes: {n}",
+  "selected（指定入口候选 + DIRECT）· 落地 {landing} / 入口 {entry} 个": "selected (specified entry candidates + DIRECT) · landing nodes: {landing} / entry nodes: {entry}",
   "没有启用中的设备；请切换为批量导出或使用已有节点": "No enabled devices; switch to batch export or use existing nodes",
   "请选择设备": "Select a device",
   "请至少勾选一个节点": "Select at least one node",
@@ -558,8 +558,8 @@
   "批量导出（单文件）": "Batch export (single file)",
   "没有启用中的设备；请改用批量导出，或前往「已有节点」页管理外部节点。": "No enabled devices; use batch export, or manage external nodes on the Existing nodes page.",
   "没有启用中的设备；可直接勾选下方已有节点并导出为一个配置文件。": "No enabled devices; you can select existing nodes below and export them as one config file.",
-  " 个已授权节点": " authorized nodes",
-  "已选 {n} 个节点": "{n} nodes selected",
+  " 个已授权节点": " authorized node(s)",
+  "已选 {n} 个节点": "{n} node(s) selected",
   "未选中": "Not selected",
   "设备（可多选，合并到同一配置文件）": "Devices (multi-select, merged into one config file)",
   "批量导出会把所选设备的节点、下方勾选的已有节点以及入口策略写入同一个配置文件（默认单 YAML），不再拆分为多个文件或 ZIP。": "Batch export writes the selected devices' nodes, existing nodes selected below and the entry policy into one config file (single YAML by default), instead of splitting into multiple files or a ZIP.",
@@ -602,9 +602,9 @@
   "没有可选入口候选；请至少勾选一个非落地节点，或将模式改为 include_all。": "No entry candidates available; select at least one non-landing node or change the mode to include_all.",
   "入口候选节点列入 Transit select 组（末尾附 DIRECT）；selected 模式至少选择一个，且不能与落地节点重合。": "Entry candidates are listed in the Transit select group (with DIRECT appended); selected mode requires at least one and it cannot overlap landing nodes.",
   "2. 选择节点与入口策略": "2. Choose nodes and entry policy",
-  "{name} {n} 个节点": "{name}: {n} nodes",
-  " · 已有节点 {n} 个": " · {n} existing nodes",
-  "已有节点 {n} 个": "{n} existing nodes",
+  "{name} {n} 个节点": "{name}: {n} node(s)",
+  " · 已有节点 {n} 个": " · existing nodes: {n}",
+  "已有节点 {n} 个": "existing nodes: {n}",
   "尚未选择节点": "No nodes selected",
   "格式": "Format",
   "节点数量": "Node count",
@@ -673,7 +673,7 @@
   "调整筛选条件或等待新的安全事件。": "Adjust filters or wait for new security events.",
   "加载更早的事件": "Load older events",
   "已加载全部 ": "Loaded all ",
-  " 条审计事件": " audit events",
+  " 条审计事件": " audit event(s)",
   "筛选动作、资源或详情…": "Filter by action, resource or details…",
   "只追加写入 SQLite；不记录密码、PSK、SSH 私钥、恢复码或 Cookie。最新事件在前": "Append-only in SQLite; never records passwords, PSKs, SSH private keys, recovery codes or cookies. Newest events first",
   "动作": "Action",
@@ -723,7 +723,7 @@
   " · 最近使用 ": " · last used ",
   "通过「修改密码」轮换": "Rotated via Change password",
   "已注册的解锁方式": "Registered unlock methods",
-  " 个 Key Slot · 可随时添加、撤销和替换；禁止删除最后一个有效槽位": " Key Slots · can be added, revoked and replaced at any time; the last valid slot cannot be deleted",
+  " 个 Key Slot · 可随时添加、撤销和替换；禁止删除最后一个有效槽位": " Key Slot(s) · can be added, revoked and replaced at any time; the last valid slot cannot be deleted",
   "当前构建未报告此能力": "This build did not report this capability",
   "注册 ": "Register ",
   " 槽位": " slot",
@@ -933,7 +933,7 @@
     [/服务器尚未完成部署（状态 (.+)）/, "Server has not finished deployment (state $1)"],
     [/新 RelayCat 管理凭据验证失败：([\s\S]*)/, "Failed to verify new RelayCat management credentials: $1"],
     [/设备状态为 (.+)，只有启用中的设备可以授权/, "Device is in state $1; only enabled devices can be authorized"],
-    [/服务器状态为 (.+)，请先完成 sing-box 安装与首次部署/, "Server is in state $1; complete sing-box installation and first deployment first"],
+    [/服务器状态为 (.+)，请先完成 sing-box 安装与首次部署/, "Server is in state $1; complete sing-box installation and first deployment before continuing"],
     [/正在部署并验证设备 (.+) 的独立 SIP023 用户凭据…/, "Deploying and verifying dedicated SIP023 user credential for device $1…"],
     [/为设备 (.+) 授权/, "Authorize device $1"],
     [/服务器状态为 (.+)，无法部署撤销后的配置/, "Server is in state $1; cannot deploy configuration after revocation"],
@@ -959,10 +959,16 @@
     [/无法加入部署队列：([\s\S]*)/, "Unable to enqueue deployment task: $1"],
     [/服务器最多 (\d+) 个/, "Too many servers (max $1)"],
     [/已有节点最多 (\d+) 个/, "Too many existing nodes (max $1)"],
+    [/落地节点最多 (\d+) 个/, "Too many landing nodes (max $1)"],
+    [/入口候选节点最多 (\d+) 个/, "Too many entry candidate nodes (max $1)"],
     [/服务器 ID 不能为空/, "Server ID cannot be empty"],
     [/已有节点 ID 不能为空/, "Existing node ID cannot be empty"],
+    [/落地节点 ID 不能为空/, "Landing node ID cannot be empty"],
+    [/入口候选节点 ID 不能为空/, "Entry candidate node ID cannot be empty"],
     [/服务器列表包含重复项/, "Server list contains duplicates"],
     [/已有节点列表包含重复项/, "Existing node list contains duplicates"],
+    [/落地节点列表包含重复项/, "Landing node list contains duplicates"],
+    [/入口候选节点列表包含重复项/, "Entry candidate node list contains duplicates"],
     [/服务器必须来自本次可应用入口策略的已选节点/, "Servers must be among the selected nodes to which the entry policy can be applied"],
     [/已有节点必须来自本次可应用入口策略的已选节点/, "Existing nodes must be among the selected nodes to which the entry policy can be applied"],
     [/落地节点必须来自本次可应用入口策略的已选节点/, "Landing nodes must be among the selected nodes to which the entry policy can be applied"],
@@ -981,7 +987,6 @@
     [/入口候选节点 (.+) 重复/, "Entry candidate node $1 is duplicated"],
     [/落地节点 (.+) 不在本次导出节点中/, "Landing node $1 is not among the nodes in this export"],
     [/入口候选节点 (.+) 不在本次导出节点中/, "Entry candidate node $1 is not among the nodes in this export"],
-    [/入口策略无效：([\s\S]*)/, "Invalid entry policy: $1"],
     [/请求格式无效：([\s\S]*)/, "Invalid request format: $1"],
     [/ufw status 执行失败：([\s\S]*)/, "ufw status failed: $1"],
     [/检测到 ufw 但未启用，未修改防火墙规则；启用 ufw 前请手动放行代理端口 (\d+)\/tcp 与 (\d+)\/udp/, "ufw detected but not enabled; firewall rules not modified. Before enabling ufw, manually allow proxy port $1/tcp and $2/udp"],
@@ -1007,6 +1012,7 @@
     [/hardware unlock method unavailable: Secure Enclave 用户验证失败或已取消：([\s\S]*)/, "Hardware unlock method unavailable: Secure Enclave user verification failed or was canceled: $1"],
     [/已检测到 YubiKey 序列号 (.+)；使用 OTP 槽位 2 的 HMAC-SHA1 challenge-response（需预先配置，RelayCat 不会写入或修改 YubiKey）。/, "Detected YubiKey serial $1; using HMAC-SHA1 challenge-response on OTP slot 2 (must be preconfigured; RelayCat will not write to or modify the YubiKey)."],
     [/YubiKey challenge-response 失败（请确认已插入 YubiKey、槽位 2 已配置为 HMAC-SHA1 challenge-response，并在提示时触摸）：([\s\S]*)/, "YubiKey challenge-response failed (make sure the YubiKey is inserted, slot 2 is configured for HMAC-SHA1 challenge-response, and touch it when prompted): $1"],
+    [/hardware unlock method unavailable: ([\s\S]*)/, "Hardware unlock method unavailable: $1"],
   ];
   const BACKEND_FRAGMENTS = [
     [/至少需要 (\d+) 个字符/g, "requires at least $1 characters"],
@@ -1016,9 +1022,22 @@
     [/旧版 Secure Enclave 槽位未启用 UserPresence，请撤销后重新注册/g, "legacy Secure Enclave slot does not have UserPresence enabled; revoke it and register again"],
     [/Secure Enclave 用户验证失败或已取消：/g, "Secure Enclave user verification failed or was canceled: "],
     [/此 Mac 的 Secure Enclave 不可用：/g, "Secure Enclave on this Mac is unavailable: "],
+    [/Secure Enclave 仅在 macOS（Apple Silicon 或配备 T2 的 Mac）且启用 CGO 的构建中可用；当前平台\/构建不支持。/g, "Secure Enclave is only available on macOS (Apple Silicon or T2 Mac) in builds with CGO enabled; the current platform/build is not supported."],
+    [/Secure Enclave 不可用/g, "Secure Enclave unavailable"],
+    [/当前构建未启用 YubiKey 探测/g, "YubiKey detection is not enabled in this build"],
+    [/未找到 ykman（YubiKey Manager CLI）。请安装 ykman 后重试。/g, "ykman (YubiKey Manager CLI) not found. Install ykman and retry."],
+    [/未检测到可访问的 YubiKey（ykman 无法连接到设备）。/g, "No accessible YubiKey detected (ykman could not connect to the device)."],
+    [/未检测到 YubiKey。/g, "No YubiKey detected."],
     [/YubiKey challenge-response 失败（请确认已插入 YubiKey、槽位 2 已配置为 HMAC-SHA1 challenge-response，并在提示时触摸）：/g, "YubiKey challenge-response failed (make sure the YubiKey is inserted, slot 2 is configured for HMAC-SHA1 challenge-response, and touch it when prompted): "],
     [/YubiKey challenge-response 失败（请确认已插入 YubiKey、槽位 2 已配置为 HMAC-SHA1 challenge-response，并在提示时触摸）/g, "YubiKey challenge-response failed (make sure the YubiKey is inserted, slot 2 is configured for HMAC-SHA1 challenge-response, and touch it when prompted)"],
     [/YubiKey 返回了无法识别的 challenge-response 响应/g, "YubiKey returned an unrecognized challenge-response"],
+    [/入口策略名称包含不允许的字符、超过 48 个字符或使用了保留名称/g, "Entry policy name contains disallowed characters, exceeds 48 characters or uses a reserved name"],
+    [/覆写目标策略组名称不能超过 128 个字符/g, "Override target policy group name cannot exceed 128 characters"],
+    [/覆写目标策略组名称不能包含控制字符或换行/g, "Override target policy group name cannot contain control characters or newlines"],
+    [/无法识别 ufw status 输出，未修改防火墙/g, "Could not parse ufw status output; firewall not modified"],
+    [/SSH Agent 不可用/g, "SSH Agent unavailable"],
+    [/远端未确认部署与监听验证成功/g, "Remote side did not confirm successful deployment and listener verification"],
+    [/远端未完成 TCP\/UDP 代理连通性验证/g, "Remote side did not complete TCP/UDP proxy connectivity verification"],
   ];
 
   function interpolate(template, vars) {
@@ -1843,7 +1862,7 @@
     const c = contentEl(); if (!c) return;
     c.replaceChildren(h("div", { class: "card" }, h("div", { class: "empty" },
       h("div", { class: "empty-icon" }, icon("alert", 20)),
-      h("div", { class: "empty-title" }, t("加载失败")), h("div", { class: "empty-sub" }, message || t("发生未知错误")),
+      h("div", { class: "empty-title" }, t("加载失败")), h("div", { class: "empty-sub" }, message ? bt(message) : t("发生未知错误")),
       button(t("重试"), "primary", retry || (() => loadRouteFromHash(true))))));
   }
   async function loadRouteFromHash(silent = false) {
@@ -3181,7 +3200,9 @@
       const filtered = state.auditEvents.filter((ev) => {
         if (state.auditOutcome !== "all" && ev.outcome !== state.auditOutcome) return false;
         if (!text) return true;
-        return (ev.action + " " + ev.resource_type + " " + ev.resource_id + " " + JSON.stringify(ev.details || {})).toLowerCase().includes(text);
+        const details = JSON.stringify(ev.details || {});
+        const localizedDetails = JSON.stringify(localizeDeep(ev.details || {}));
+        return (ev.action + " " + ev.resource_type + " " + ev.resource_id + " " + details + " " + localizedDetails).toLowerCase().includes(text);
       });
       if (!filtered.length) {
         rowsHost.appendChild(h("tr", null, h("td", { colspan: "5" }, h("div", { class: "empty" }, h("div", { class: "empty-title" }, t("没有匹配的审计事件")), h("div", { class: "empty-sub" }, t("调整筛选条件或等待新的安全事件。"))))));
@@ -3305,13 +3326,16 @@
 
     // Capability map & add methods
     const capByKind = Object.fromEntries(caps.map((c) => [c.kind, c]));
-    function addSlotButton(kind, labelPlaceholder, defaultLabel, needsTouch) {
+    function addSlotButton(kind, defaultLabel, needsTouch) {
       const cap = capByKind[kind] || { available: false, reason: t("当前构建未报告此能力") };
-      const labelInput = h("input", { class: "input", type: "text", value: defaultLabel, maxlength: 128, disabled: !cap.available });
+      const displayDefault = t(defaultLabel);
+      const labelInput = h("input", { class: "input", type: "text", value: displayDefault, maxlength: 128, disabled: !cap.available });
       const btn = button(t("注册 ") + capName(kind) + t(" 槽位"), "primary", async () => {
         setBusy(btn, true, needsTouch ? t("请触摸 YubiKey…") : t("正在执行硬件操作…"));
+        const entered = labelInput.value.trim();
+        const label = entered && entered !== displayDefault ? entered : defaultLabel;
         try {
-          const res = await api("POST", "/api/vault/slots", { kind, label: labelInput.value.trim() || defaultLabel }, {});
+          const res = await api("POST", "/api/vault/slots", { kind, label }, {});
           toast(bt(res.notice) || (capName(kind) + t(" 槽位已注册")));
           loadRouteFromHash(true);
         } catch (e) { setBusy(btn, false); handleActionError(e); }
@@ -3330,7 +3354,7 @@
         title: t("生成一次性恢复码"), body: [h("p", null, t("恢复码是一个随机 256-bit 密钥，可离线保存并直接解锁 Vault。它只会在生成后显示一次，RelayCat 不会保存明文恢复码。")), errBox],
         confirmLabel: t("生成恢复码"),
         onConfirm: async () => {
-          const res = await api("POST", "/api/vault/slots", { kind: "recovery", label: t("离线恢复码") });
+          const res = await api("POST", "/api/vault/slots", { kind: "recovery", label: "离线恢复码" });
           showOneTimeSecret(res); loadRouteFromHash(true); return res;
         },
       });
@@ -3339,7 +3363,7 @@
       h("div", { class: "row between" }, h("div", { class: "strong" }, t("恢复码")), badge(t("可选"), "info")),
       h("div", { class: "hint" }, t("适合离线保存的应急解锁方式。生成后只显示一次；可随时像其他槽位一样撤销。")), h("div", { class: "row" }, recBtn)));
     const addCard = h("div", { class: "card" }, h("div", { class: "card-head" }, h("div", null, h("div", { class: "card-title" }, t("添加解锁方式")), h("div", { class: "card-sub" }, t("硬件解锁必须真正执行硬件保护的密码学操作；运行时能力检测会如实显示不可用原因")))),
-      h("div", { class: "card-body stack" }, h("div", { class: "grid grid-2" }, addSlotButton("yubikey", "", "YubiKey 5", true), addSlotButton("secure_enclave", "", t("内置 Secure Enclave"), false)), recoveryPanel));
+      h("div", { class: "card-body stack" }, h("div", { class: "grid grid-2" }, addSlotButton("yubikey", "YubiKey 5", true), addSlotButton("secure_enclave", "内置 Secure Enclave", false)), recoveryPanel));
 
     const lockCard = h("div", { class: "card" }, h("div", { class: "card-body row between wrap" },
       h("div", null, h("div", { class: "card-title" }, t("手动锁定")), h("div", { class: "card-sub" }, t("立即清除内存主密钥并注销所有 Dashboard 会话；远程 sing-box 服务继续独立运行。"))),
