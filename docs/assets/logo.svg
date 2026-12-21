@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="RelayCat logo">
+  <defs>
+    <linearGradient id="brand" x1="0.12" y1="0.06" x2="0.88" y2="0.94">
+      <stop offset="0" stop-color="#2dd4a8"/>
+      <stop offset="1" stop-color="#0f8a6c"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="148" fill="url(#brand)"/>
+  <circle cx="155" cy="236" r="47" fill="#0b231b"/>
+  <circle cx="357" cy="236" r="47" fill="#0b231b"/>
+</svg>
