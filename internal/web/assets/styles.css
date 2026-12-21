@@ -106,6 +106,17 @@ button { cursor: pointer; }
 .lock-side { padding: 38px 36px; display: flex; flex-direction: column; gap: 18px; background: var(--surface); }
 .lock-side h2 { font-size: 20px; font-weight: 680; }
 .lock-side .lead { color: var(--muted); font-size: 13px; }
+.lock-tools { display: flex; justify-content: flex-end; margin-top: -12px; margin-bottom: -6px; position: relative; z-index: 2; }
+.lang-switch {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--surface-soft);
+}
+.lang-option {
+  border: 0; background: transparent; color: var(--muted); padding: 4px 10px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; line-height: 1.35; white-space: nowrap; transition: background .12s, color .12s;
+}
+.lang-option:hover { color: var(--ink); }
+.lang-option.active { background: var(--accent); color: #fff; box-shadow: 0 2px 8px rgba(15,138,108,0.25); }
 .divider { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; margin: 2px 0; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .cap-list { display: flex; flex-direction: column; gap: 8px; }
